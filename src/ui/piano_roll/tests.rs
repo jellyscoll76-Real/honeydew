@@ -999,7 +999,7 @@ mod component {
     use crate::theme::theme_by_id;
     use crate::ui::UiCtx;
     use crate::ui::clips::{Selection, place_row};
-    use crate::ui::piano_roll::notes::{Geom, SnapMode};
+    use crate::ui::piano_roll::notes::{Geom, NoteSpan, SnapMode, join_selected};
     use crate::ui::piano_roll::{BEAT_U, PianoRoll, PianoRollAction, Remembered, RollOptions};
     use crate::ui::timeline;
 

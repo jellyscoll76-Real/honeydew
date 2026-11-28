@@ -3473,6 +3473,11 @@ pub(crate) fn note_clipboard(ctx: &egui::Context) -> Vec<Event> {
         .unwrap_or_default()
 }
 
+#[cfg(test)]
+fn set_note_clipboard(ctx: &egui::Context, notes: Vec<Event>) {
+    set_note_clipboard_with_vocal(ctx, notes, Vec::new());
+}
+
 fn set_note_clipboard_with_vocal(
     ctx: &egui::Context,
     notes: Vec<Event>,
