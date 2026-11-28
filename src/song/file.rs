@@ -469,6 +469,9 @@ pub struct VocalNoteState {
     pub pos: u32,
     pub key: u8,
     pub lyric: String,
+    /// This note continues the preceding lyric instead of starting another syllable.
+    /// Added by `HDVo` v3; older records and ordinary lyric notes default to false.
+    pub continuation: bool,
     /// Per-note vocal expression, normalized to 0..=1.
     pub dynamics: f32,
     pub breathiness: f32,

@@ -3035,7 +3035,7 @@ mod component {
     #[test]
     fn every_note_menu_item_is_enabled() {
         let items = crate::ui::piano_roll::more_items();
-        assert_eq!(items.len(), 20);
+        assert_eq!(items.len(), 21);
         assert!(items.iter().all(|i| !i.disabled));
     }
 
@@ -3053,6 +3053,46 @@ mod component {
         rig.tap(rig.text("Transpose -1").expect("the menu stays open"));
         assert_eq!(keys(&rig), [71, 64]);
         assert_eq!(rig.all, [DONE, DONE]);
+    }
+
+    #[test]
+    fn join_combines_only_exactly_contiguous_notes_of_the_same_pitch() {
+        let mut events = vec![
+            n(0, 64.0, 60),
+            n(64, 32.0, 60),
+            n(96, 32.0, 60),
+            n(160, 64.0, 67),
+        ];
+        let mut selected = vec![true, true, true, false];
+        let lineage = join_selected(&mut events, &mut selected).expect("contiguous notes join");
+        assert_eq!(spans(&events), [(0, 128.0, 60), (160, 64.0, 67)]);
+        assert_eq!(selected, [true, false]);
+        assert_eq!(lineage.sources.len(), 3);
+        assert_eq!(
+            lineage.joined,
+            NoteSpan {
+                start: 0,
+                len: 128.0,
+                key: 60,
+            }
+        );
+
+        for mut events in [
+            vec![n(0, 64.0, 60), n(65, 32.0, 60)], // gap
+            vec![n(0, 64.0, 60), n(63, 32.0, 60)], // overlap
+            vec![n(0, 64.0, 60), n(64, 32.0, 61)], // mixed pitch
+            vec![n(0, 64.0, 60)],                 // only one
+        ] {
+            let original = events.clone();
+            let mut selected = vec![true; events.len()];
+            assert_eq!(join_selected(&mut events, &mut selected), None);
+            assert_eq!(
+                events,
+                original,
+                "rejected joins leave event timing and content intact"
+            );
+            assert_eq!(selected, vec![true; original.len()]);
+        }
     }
 
     #[test]
@@ -3549,6 +3589,7 @@ mod component {
                 pos: 0,
                 key: 70,
                 lyric: "teto".into(),
+                continuation: false,
                 dynamics: 0.5,
                 breathiness: 0.0,
                 formant: 0.5,

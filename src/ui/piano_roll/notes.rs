@@ -389,6 +389,46 @@ pub fn add_note(
     i
 }
 
+/// A note's identity and duration for edit lineage, expressed in content ticks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NoteSpan {
+    pub start: u32,
+    pub len: f64,
+    pub key: u8,
+}
+
+impl NoteSpan {
+    fn of(event: &Event) -> Option<Self> {
+        let (start, len, key) = note(event)?;
+        Some(Self {
+            start: start as u32,
+            len,
+            key,
+        })
+    }
+}
+
+/// One selected note split into consecutive pieces.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SliceLineage {
+    pub source: NoteSpan,
+    pub pieces: Vec<NoteSpan>,
+}
+
+/// The source notes and result of a successful join.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JoinLineage {
+    pub sources: Vec<NoteSpan>,
+    pub joined: NoteSpan,
+}
+
+/// A source note and its generated copy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CopyLineage {
+    pub source: NoteSpan,
+    pub copy: NoteSpan,
+}
+
 /// Removes the selected events; false when nothing was selected.
 pub fn remove_selected(events: &mut Vec<Event>, sel: &mut Vec<bool>) -> bool {
     let before = events.len();
@@ -484,27 +524,41 @@ pub fn scale_notes(orig: &[Event], which: &[bool], finger: f64, grid: Option<f64
 }
 
 /// Copies the selected notes (velocity, pan and slide too) to just after the selection (its span rounded up to
-/// `grid`); the copies become the selection.
-pub fn duplicate_selected(events: &mut Vec<Event>, sel: &mut Vec<bool>, grid: f64) {
+/// `grid`); the copies become the selection. Returns source-to-copy lineage for attached metadata.
+pub fn duplicate_selected(
+    events: &mut Vec<Event>,
+    sel: &mut Vec<bool>,
+    grid: f64,
+) -> Vec<CopyLineage> {
     let (mut start, mut end) = (f64::MAX, f64::MIN);
     for (pos, len, _) in flagged(events, sel) {
         start = start.min(pos);
         end = end.max(pos + len);
     }
     if start == f64::MAX {
-        return;
+        return Vec::new();
     }
     let interval = ((end - start) / grid).ceil().max(1.0) * grid;
+    let mut lineage = Vec::new();
     let copies: Vec<Event> = events
         .iter()
         .zip(sel.iter())
         .filter(|(_, s)| **s)
-        .filter_map(|(e, _)| note(e).map(|(pos, len, key)| with(*e, pos + interval, len, key)))
+        .filter_map(|(e, _)| {
+            let (pos, len, key) = note(e)?;
+            let copy = with(*e, pos + interval, len, key);
+            lineage.push(CopyLineage {
+                source: NoteSpan::of(e)?,
+                copy: NoteSpan::of(&copy)?,
+            });
+            Some(copy)
+        })
         .collect();
     sel.iter_mut().for_each(|s| *s = false);
     sel.extend(copies.iter().map(|_| true));
     events.extend(copies);
     sort(events, sel);
+    lineage
 }
 
 /// Moves the selected notes' starts to the nearest `grid` line; false when nothing moved.
@@ -533,8 +587,13 @@ pub fn legato_selected(events: &mut [Event], sel: &[bool], bar: f64) {
 }
 
 /// Adds a copy of each selected note `dk` keys away (skipping those that would leave the key range); the
-/// copies start unselected.
-pub fn double_selected(events: &mut Vec<Event>, sel: &mut Vec<bool>, dk: i32) {
+/// copies start unselected. Returns source-to-copy lineage for attached metadata.
+pub fn double_selected(
+    events: &mut Vec<Event>,
+    sel: &mut Vec<bool>,
+    dk: i32,
+) -> Vec<CopyLineage> {
+    let mut lineage = Vec::new();
     let copies: Vec<Event> = events
         .iter()
         .zip(sel.iter())
@@ -544,12 +603,18 @@ pub fn double_selected(events: &mut Vec<Event>, sel: &mut Vec<bool>, dk: i32) {
             let key = u8::try_from(i32::from(key) + dk)
                 .ok()
                 .filter(|&k| k <= TOP_KEY)?;
-            Some(with(*e, pos, len, key))
+            let copy = with(*e, pos, len, key);
+            lineage.push(CopyLineage {
+                source: NoteSpan::of(e)?,
+                copy: NoteSpan::of(&copy)?,
+            });
+            Some(copy)
         })
         .collect();
     sel.extend(copies.iter().map(|_| false));
     events.extend(copies);
     sort(events, sel);
+    lineage
 }
 
 /// Sets every selected note to `len` ticks.
@@ -570,16 +635,22 @@ pub enum Slice {
 /// The cuts fall on whole ticks, the i-th at round(i·piece) after the start, so rounding never adds up and the pieces
 /// sum to the note exactly (1/16T, 21⅓ ticks, cuts 21, 22, 21 …). No cut lies within half a tick of the end, and a
 /// note shorter than a tick a part is not cut, so a note no longer than a piece stays whole and no piece is empty.
-/// The pieces are selected; re-sorted.
-pub fn slice_selected(events: &mut Vec<Event>, sel: &mut Vec<bool>, by: Slice) {
+/// The pieces are selected; re-sorted. Returns each selected note's piece lineage.
+pub fn slice_selected(
+    events: &mut Vec<Event>,
+    sel: &mut Vec<bool>,
+    by: Slice,
+) -> Vec<SliceLineage> {
     sel.resize(events.len(), false);
     let (mut out, mut out_sel) = (Vec::new(), Vec::new());
+    let mut lineage = Vec::new();
     for (e, &s) in events.iter().zip(sel.iter()) {
         let Some((pos, len, key)) = note(e).filter(|_| s) else {
             out.push(*e);
             out_sel.push(s);
             continue;
         };
+        let source = NoteSpan::of(e).expect("selected note has a span");
         let piece = match by {
             Slice::Every(size) => size.ticks().unwrap_or(len),
             Slice::Into(n) if len >= f64::from(n) => len / f64::from(n),
@@ -587,14 +658,83 @@ pub fn slice_selected(events: &mut Vec<Event>, sel: &mut Vec<bool>, by: Slice) {
         };
         let cuts = (1..).map(|i| pos + (f64::from(i) * piece).round());
         let mut start = pos;
+        let mut pieces = Vec::new();
         for end in cuts.take_while(|&c| c < pos + len - 0.5).chain([pos + len]) {
-            out.push(with(*e, start, end - start, key));
+            let part = with(*e, start, end - start, key);
+            pieces.push(NoteSpan::of(&part).expect("slice produced a note"));
+            out.push(part);
             out_sel.push(true);
             start = end;
+        }
+        lineage.push(SliceLineage { source, pieces });
+    }
+    (*events, *sel) = (out, out_sel);
+    sort(events, sel);
+    lineage
+}
+
+/// Joins the selected notes only when they are a contiguous, same-pitch chain. Gaps, overlaps, mixed pitches,
+/// non-note selections and single notes are rejected without changing any event or selection.
+pub fn join_selected(events: &mut Vec<Event>, sel: &mut Vec<bool>) -> Option<JoinLineage> {
+    sel.resize(events.len(), false);
+    let selected_indices: Vec<_> = sel
+        .iter()
+        .enumerate()
+        .filter_map(|(i, selected)| selected.then_some(i))
+        .collect();
+    if selected_indices.len() < 2
+        || selected_indices
+            .iter()
+            .any(|&i| note(&events[i]).is_none())
+    {
+        return None;
+    }
+    let mut sources: Vec<_> = selected_indices
+        .iter()
+        .map(|&i| NoteSpan::of(&events[i]).expect("selected event is a note"))
+        .collect();
+    sources.sort_by(|a, b| a.start.cmp(&b.start));
+    let key = sources[0].key;
+    if sources.iter().any(|source| source.key != key)
+        || sources.windows(2).any(|pair| {
+            f64::from(pair[0].start) + pair[0].len != f64::from(pair[1].start)
+        })
+    {
+        return None;
+    }
+    let first_index = selected_indices
+        .iter()
+        .copied()
+        .find(|&i| NoteSpan::of(&events[i]).is_some_and(|span| span == sources[0]))?;
+    let last = *sources.last()?;
+    let joined = with(
+        events[first_index],
+        f64::from(sources[0].start),
+        f64::from(last.start) + last.len - f64::from(sources[0].start),
+        key,
+    );
+    let joined_span = NoteSpan::of(&joined)?;
+    let mut out = Vec::with_capacity(events.len() - selected_indices.len() + 1);
+    let mut out_sel = Vec::with_capacity(out.capacity());
+    let mut inserted = false;
+    for (i, event) in events.iter().copied().enumerate() {
+        if selected_indices.contains(&i) {
+            if !inserted {
+                out.push(joined);
+                out_sel.push(true);
+                inserted = true;
+            }
+        } else {
+            out.push(event);
+            out_sel.push(sel[i]);
         }
     }
     (*events, *sel) = (out, out_sel);
     sort(events, sel);
+    Some(JoinLineage {
+        sources,
+        joined: joined_span,
+    })
 }
 
 /// The flags of the notes a note-menu item acts on: the selection, or every note when nothing is selected.

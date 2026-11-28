@@ -620,7 +620,12 @@ fn write_clip(
             if clip.file.vocal_notes.len() > 16_384 {
                 return Err(FlmError::new("HDVo", FlmErrorKind::TooLarge));
             }
-            writer.u16(2)?;
+            let version = if clip.file.vocal_notes.iter().any(|note| note.continuation) {
+                3
+            } else {
+                2
+            };
+            writer.u16(version)?;
             writer.u16(clip.file.vocal_notes.len() as u16)?;
             for note in &clip.file.vocal_notes {
                 if note.key > 127 || note.lyric.len() > u16::MAX as usize || note.pitch.len() > 512
@@ -629,6 +634,9 @@ fn write_clip(
                 }
                 writer.u32(note.pos)?;
                 writer.u8(note.key)?;
+                if version >= 3 {
+                    writer.u8(u8::from(note.continuation))?;
+                }
                 writer.vstr16(note.lyric.as_bytes())?;
                 for value in [note.dynamics, note.breathiness, note.formant] {
                     writer.f32(if value.is_finite() {
