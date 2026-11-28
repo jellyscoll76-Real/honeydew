@@ -1037,11 +1037,10 @@ impl<R: AudioRenderer> AudioOutput<R> {
             {
                 self.diagnostic_at = now;
                 android_output::diagnostic(format!(
-                    "BanaForge audio: mode={:?} backend=Oboe/{:?} rate={}Hz burst={} callback={} frames buffer={} frames capacity={} frames callback_CPU_load={:.1}% hardware_xruns={:?} reported_xruns_or_deadline_misses={}",
+                    "BanaForge audio: mode={:?} backend=Oboe/{:?} rate={}Hz callback={} frames buffer={} frames capacity={} frames callback_CPU_load={:.1}% hardware_xruns={:?} reported_xruns_or_deadline_misses={}",
                     self.buffer_mode,
                     stream.get_audio_api(),
                     stream.get_sample_rate(),
-                    stream.get_frames_per_burst(),
                     self.shared.buffer_frames.load(Ordering::Acquire),
                     stream.get_buffer_size_in_frames(),
                     stream.get_buffer_capacity_in_frames(),
@@ -1472,7 +1471,8 @@ mod tests {
 
     #[test]
     fn android_profile_targets_saturate_safely_for_invalid_burst_metadata() {
-        assert_eq!(android_profile_buffer(BufferMode::Fast, 0, 0), Some(2));
+        // Invalid zero metadata falls back to one frame: no reported burst/capacity exists to scale safely.
+        assert_eq!(android_profile_buffer(BufferMode::Fast, 0, 0), Some(1));
         assert_eq!(
             android_profile_buffer(BufferMode::UltraSafe, i32::MAX, i32::MAX),
             Some(i32::MAX)
