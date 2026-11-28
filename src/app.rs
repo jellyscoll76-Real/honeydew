@@ -555,9 +555,11 @@ impl BanaForgeApp {
                 self.audio
                     .set_low_latency(&self.song, self.settings.low_latency);
             }
-            if self.settings.sound_mode != self.settings_saved.sound_mode {
-                self.audio
-                    .set_sound_mode(&self.song, self.settings.sound_mode);
+            if self.settings.sound_mode != self.settings_saved.sound_mode
+                && !self.audio.set_sound_mode(&self.song, self.settings.sound_mode)
+            {
+                // The active stream kept its previous mode because the replacement was rejected.
+                self.settings.sound_mode = self.settings_saved.sound_mode;
             }
             if self.settings.multi_core != self.settings_saved.multi_core {
                 self.audio.set_multi_core(self.settings.multi_core);

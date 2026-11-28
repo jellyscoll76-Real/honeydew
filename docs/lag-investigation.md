@@ -52,17 +52,20 @@ silently marked fixed by this performance pass.
 - Existing weak-source mesh caching remains memory-bounded. This reduces geometry
   generation/copy/upload; it does not yet introduce a multilevel sample-summary
   pyramid or establish a measured phone FPS improvement.
-- Mobile Sound Mode restores stable IDs: NATIVE=3, FAST=1, SAFE=0, ULTRA SAFE=2.
+- Mobile Sound Mode uses stable IDs: NATIVE=3, FAST=1, SAFE=0, ULTRA SAFE=2.
   The raw slider is desktop-only; its persisted value cannot override mobile modes.
-  Android requests device-selected/default, 256, 1024 and 2048 callback frames.
-  iOS retains its session-managed buffer. Desktop controls remain unchanged.
-- CPAL 0.18.2 Android backend (`realtime` feature already enabled) requests AAudio
-  LowLatency and uses burst-based underrun tuning for the default/native stream.
-  Fixed profiles request callback frames, not a guaranteed total output latency.
-  CPAL's fixed-buffer capacity request is twice the callback size. No promise of
-  96–192-frame bursts, near-zero latency, per-profile thread priority or special
-  aggressive underrun algorithm is made. System/driver scheduling remains backend
-  managed; denied real-time/low-latency requests are possible.
+  Android uses Oboe's automatic AAudio selection with OpenSL ES fallback and asks
+  for low-latency performance in every profile. Native leaves the device queue at
+  its default; Fast, Safe and Ultra Safe request two, four and eight times the
+  opened stream's reported frames-per-burst, respectively. The callback block is
+  left at the backend's burst cadence. Targets are capped at reported capacity and
+  the backend's actual accepted size is logged; mode labels do not guarantee a
+  particular latency or exact buffer size. iOS retains its session-managed buffer.
+- Oboe/AAudio xrun counts are recorded when available. When a backend exposes no
+  xrun counter, callbacks that exceed their own frame deadline are counted as
+  callback deadline misses (not hardware underruns). The performance view's DSP
+  CPU load is measured separately; larger buffers do not reduce DSP consumption.
+  System scheduling and route conversion remain backend-managed.
 - Added LOD geometry/transient/reversal/tail tests and stable preset-policy tests;
   expanded playback regression workflow to exercise settings and mapping tests.
   Android smoke checks and on-phone FPS/underrun/latency comparisons still needed.

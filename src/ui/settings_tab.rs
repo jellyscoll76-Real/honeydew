@@ -929,7 +929,7 @@ impl SettingsTab {
                     #[cfg(desktop)]
                     let sound_mode_tip = "STANDARD: general-purpose mode with broad device compatibility.\nMULTITRACK: experimental; FL-style per-input multitrack routing is not implemented yet. The buffer slider works in either mode.";
                     #[cfg(not(desktop))]
-                    let sound_mode_tip = "NATIVE: Android Oboe low-latency path (AAudio where recommended, OpenSL ES fallback).\nFAST: OpenSL ES, low-latency request, 256-frame callback target.\nSAFE: OpenSL ES, 1024-frame callback target.\nULTRA SAFE: OpenSL ES, 2048-frame callback target. Device limits may change actual buffers; diagnostics report accepted values. Higher buffers trade responsiveness for headroom. iOS retains its audio-session buffer.";
+                    let sound_mode_tip = "NATIVE: Oboe selects Android's modern low-latency path (AAudio where supported, with OpenSL ES fallback) and keeps the device's default queue.\nFAST: Requests a two-device-burst queue for minimum practical latency.\nSAFE: Requests four device bursts for additional scheduling headroom.\nULTRA SAFE: Requests eight device bursts for maximum queue headroom. The backend reports the actual accepted buffer and underruns. Larger buffers add playback latency; they do not reduce DSP workload. iOS retains its audio-session buffer.";
                     crate::ui::tooltip::tip(ui, button_rect, sound_mode_tip, None);
                 }
                 if matches!(choice, Choice::WaveformQuality) {
@@ -1059,7 +1059,7 @@ impl SettingsTab {
                 crate::ui::tooltip::tip(
                     ui,
                     r,
-                    "Chooses the output buffer target. Native uses the device default; smaller frame sizes reduce latency but increase CPU and dropout risk. The setting works independently of Sound Mode.",
+                    "Chooses an output-buffer target where supported. Smaller buffers reduce latency but leave less time to meet each audio deadline; buffer size does not reduce DSP workload. This desktop control is independent of Sound Mode.",
                     None,
                 );
             }
@@ -1959,7 +1959,7 @@ mod tests {
             &[],
         );
         assert_eq!(
-            items.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(),
+            items.iter().map(|item| &*item.label).collect::<Vec<_>>(),
             [
                 "Small Pill (OG)",
                 "Default Square",
@@ -1972,7 +1972,7 @@ mod tests {
             items
                 .iter()
                 .filter(|item| item.current)
-                .map(|item| item.label.as_str())
+                .map(|item| &*item.label)
                 .collect::<Vec<_>>(),
             ["Default Square"]
         );

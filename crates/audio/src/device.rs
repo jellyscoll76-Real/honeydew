@@ -707,6 +707,10 @@ impl<R: AudioRenderer> AudioOutput<R> {
     where
         F: FnOnce(u32) -> Result<R, E>,
     {
+        // Initialize the callback clock here on the control thread. Its OnceLock must never need
+        // first-use synchronization from the real-time callback.
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = clock();
         // Android uses AAudio's native hardware FastMixer rate (typically 48 kHz) when no project rate is
         // requested, avoiding AudioFlinger software resampling and reducing buffer underruns (#145/#156).
         let rate = match rate {
@@ -907,11 +911,15 @@ impl<R: AudioRenderer> AudioOutput<R> {
     {
         let tick = self.shared.tick.load(Ordering::Acquire);
         let playing = self.transport_playing;
-        drop(self.stream.take());
-        #[cfg(target_os = "android")]
-        drop(self.android_stream.take());
-        self.shared.failed.store(true, Ordering::Release);
+        // Open and start the replacement before touching the current stream. If a route or profile
+        // rejects the new configuration, the existing output remains live and keeps its transport.
         let mut replacement = Self::start_with_mode_at(mode, rate, make_renderer)?;
+        // Keep the stream-lifetime underrun total monotonic across profile changes while retaining
+        // any xrun observed by the replacement during its startup callback.
+        replacement.shared.underruns.fetch_add(
+            self.shared.underruns.load(Ordering::Acquire),
+            Ordering::AcqRel,
+        );
         let _ = replacement.send(AudioCommand::Seek(tick));
         if playing {
             let _ = replacement.send(AudioCommand::Play);
@@ -1029,12 +1037,14 @@ impl<R: AudioRenderer> AudioOutput<R> {
             {
                 self.diagnostic_at = now;
                 android_output::diagnostic(format!(
-                    "BanaForge audio: mode={:?} backend=Oboe/{:?} rate={}Hz callback={} frames buffer={} frames callback_CPU_load={:.1}% hardware_xruns={:?} reported_xruns_or_deadline_misses={}",
+                    "BanaForge audio: mode={:?} backend=Oboe/{:?} rate={}Hz burst={} callback={} frames buffer={} frames capacity={} frames callback_CPU_load={:.1}% hardware_xruns={:?} reported_xruns_or_deadline_misses={}",
                     self.buffer_mode,
                     stream.get_audio_api(),
                     stream.get_sample_rate(),
+                    stream.get_frames_per_burst(),
                     self.shared.buffer_frames.load(Ordering::Acquire),
                     stream.get_buffer_size_in_frames(),
+                    stream.get_buffer_capacity_in_frames(),
                     f32::from_bits(self.shared.cpu.load(Ordering::Acquire)) * 100.0,
                     stream.get_xrun_count(),
                     self.shared.underruns.load(Ordering::Acquire)
@@ -1067,10 +1077,30 @@ impl<R: AudioRenderer> AudioOutput<R> {
     }
 }
 
+/// Android output queue target in frames. The low-latency floor is two device bursts (the practical starting point
+/// recommended for callback-based streams); Safe and Ultra Safe retain four and eight bursts of scheduling headroom.
+/// Native leaves the queue at the device/Oboe default. Targets are clipped to the stream's reported capacity; the
+/// backend's accepted size is separately logged because it may round or clamp the request.
+#[cfg(any(target_os = "android", test))]
+fn android_profile_buffer(mode: BufferMode, burst: i32, capacity: i32) -> Option<i32> {
+    let burst = burst.max(1);
+    let target = match mode {
+        BufferMode::Native => return None,
+        BufferMode::Fast => burst.saturating_mul(2),
+        BufferMode::Safe => burst.saturating_mul(4),
+        BufferMode::UltraSafe => burst.saturating_mul(8),
+        BufferMode::Fixed(frames) => i32::try_from(frames)
+            .unwrap_or(i32::MAX)
+            .clamp(64, 8192)
+            .max(burst),
+    };
+    Some(target.min(capacity.max(burst)).max(burst))
+}
+
 /// Keeps the device's default format, rate and channel count, changing only the buffer size when the device exposes a
 /// supported range for that exact format. `Unknown` deliberately keeps `Default`: some backends cannot validate a
-/// requested fixed size until stream creation. Android's AAudio says `Unknown` (its burst is known once a stream is
-/// open) and fits a fixed size to the device itself: there a [`BufferMode::Fixed`] size goes as asked.
+/// requested fixed size until stream creation. Android tunes its active Oboe queue after opening, from the device's
+/// reported burst and capacity (`android_profile_buffer`).
 fn output_config(
     device: &cpal::Device,
     default: &SupportedStreamConfig,
@@ -1397,6 +1427,57 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn android_profiles_scale_from_the_device_burst_and_clip_to_capacity() {
+        for (burst, expected) in [
+            (96, [192, 384, 768]),
+            (192, [384, 768, 1536]),
+            (240, [480, 960, 1920]),
+        ] {
+            assert_eq!(
+                android_profile_buffer(BufferMode::Native, burst, 16_384),
+                None
+            );
+            assert_eq!(
+                android_profile_buffer(BufferMode::Fast, burst, 16_384),
+                Some(expected[0])
+            );
+            assert_eq!(
+                android_profile_buffer(BufferMode::Safe, burst, 16_384),
+                Some(expected[1])
+            );
+            assert_eq!(
+                android_profile_buffer(BufferMode::UltraSafe, burst, 16_384),
+                Some(expected[2])
+            );
+        }
+        assert_eq!(
+            android_profile_buffer(BufferMode::UltraSafe, 192, 500),
+            Some(500)
+        );
+        assert_eq!(
+            android_profile_buffer(BufferMode::Fixed(32), 192, 4096),
+            Some(192)
+        );
+        assert_eq!(
+            android_profile_buffer(BufferMode::Fixed(512), 192, 4096),
+            Some(512)
+        );
+        assert_eq!(
+            android_profile_buffer(BufferMode::Fixed(9000), 192, 4096),
+            Some(4096)
+        );
+    }
+
+    #[test]
+    fn android_profile_targets_saturate_safely_for_invalid_burst_metadata() {
+        assert_eq!(android_profile_buffer(BufferMode::Fast, 0, 0), Some(2));
+        assert_eq!(
+            android_profile_buffer(BufferMode::UltraSafe, i32::MAX, i32::MAX),
+            Some(i32::MAX)
+        );
+    }
 
     struct TestRenderer {
         tick: u64,
