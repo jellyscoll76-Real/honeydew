@@ -45,9 +45,8 @@ impl<R: AudioRenderer> AudioOutputCallback for Callback<R> {
             self.xruns = count;
         }
         // Queue-depth estimate, NOT a measured touch-to-sound latency. Routing and DAC add latency.
-        let heard = clock().map(|now| {
-            now + i64::from(buffer_frames) * 1_000_000_000 / i64::from(rate.max(1))
-        });
+        let heard = clock()
+            .map(|now| now + i64::from(buffer_frames) * 1_000_000_000 / i64::from(rate.max(1)));
         self.state
             .callback(frames, 2, rate, heard, &mut self.scratch, |at, rendered| {
                 for (out, pair) in data[at..].iter_mut().zip(rendered.chunks_exact(2)) {
