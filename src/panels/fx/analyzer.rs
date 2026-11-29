@@ -258,7 +258,12 @@ fn draw_or_detached(
         if !open {
             state.settings.insert(DETACH_SETTING, 0.0);
         }
-        draw(ui, cx, id, rect, module, state, ink)
+        let was_detached = setting(state, DETACH_SETTING, 0.0) >= 0.5;
+        let edits = draw(ui, cx, id, rect, module, state, ink);
+        if !was_detached && setting(state, DETACH_SETTING, 0.0) >= 0.5 {
+            ui.data_mut(|d| d.insert_temp(window_id, true));
+        }
+        edits
     }
 }
 
@@ -889,10 +894,6 @@ impl Graphs {
         let detach_clicked = !detached && button(ui, 4.2, "detach", IconId::Detach, detached);
         if detach_clicked {
             state.settings.insert(DETACH_SETTING, 1.0);
-            let window_id = ui
-                .id()
-                .with(("advanced analyzer floating window", module.instance_id));
-            ui.data_mut(|d| d.insert_temp(window_id, true));
         }
         // The overlay.
         if zoom {
