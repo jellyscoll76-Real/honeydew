@@ -54,11 +54,11 @@
 //! folder in the system's file manager ([`SettingsTab::take_reveal`]). They show only where there is such a folder
 //! ([`SettingsTab::content`]): natively, not on the web; on Android the system Files app shows it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
-    Align2, Color32, DragValue, Id, Pos2, Rect, Response, Sense, Shape, TextEdit, Ui, UiBuilder,
+    Align2, Color32, Id, Pos2, Rect, Response, Sense, Shape, TextEdit, Ui, UiBuilder,
     WidgetInfo, WidgetType, vec2,
 };
 
@@ -142,6 +142,7 @@ enum Kind {
     /// The output buffer target slider, with a native/default position at zero.
     BufferSize,
     WaveformGap,
+    BarLineLimit,
     McpPort,
     McpToken,
     McpStatus,
@@ -218,6 +219,7 @@ enum Choice {
     SoundMode,
     WaveformQuality,
     NoteStyle,
+    ActivityIndicator,
     Theme,
     /// `Animation`: `Full`, `Reduced` (no animations) or `Minimal` (no scroll inertia either).
     Animation,
@@ -243,6 +245,28 @@ const fn row(label: &'static str, kind: Kind) -> Row {
     Row { label, kind }
 }
 
+/// One-U square information target centred one U left of the settings column.
+fn row_help_rect(slot: Rect, m: crate::metrics::Metrics) -> Rect {
+    let side = m.u(1.0);
+    Rect::from_center_size(
+        Pos2::new(slot.left() - side, slot.center().y),
+        vec2(side, side),
+    )
+}
+
+fn numeric_draft_value(
+    text: &str,
+    range: &std::ops::RangeInclusive<u16>,
+    finalize: bool,
+) -> Option<u16> {
+    let value = text.parse::<u16>().ok()?;
+    if finalize {
+        Some(value.clamp(*range.start(), *range.end()))
+    } else {
+        range.contains(&value).then_some(value)
+    }
+}
+
 // Explicit platform inputs let host tests exercise mobile filtering too.
 fn platform_row_visible(r: &Row, desktop: bool, web: bool) -> bool {
     !(web
@@ -260,7 +284,7 @@ fn platform_row_visible(r: &Row, desktop: bool, web: bool) -> bool {
 
 /// Every row of the SETTINGS tab, in order.
 // The raw buffer slider is desktop-only; mobile has one fewer settings row.
-const ROWS: [Row; 78 + cfg!(desktop) as usize] = {
+const ROWS: [Row; 82 + cfg!(desktop) as usize] = {
     use Kind::*;
     [
         row("MIDI:", Header),
@@ -312,7 +336,6 @@ const ROWS: [Row; 78 + cfg!(desktop) as usize] = {
             "Show information buttons",
             Toggle(|s| &mut s.show_information_buttons),
         ),
-        row("Application:", Header),
         row("Edit:", Header),
         row(
             "Show Playlist envelopes",
@@ -340,10 +363,21 @@ const ROWS: [Row; 78 + cfg!(desktop) as usize] = {
             Toggle(|s| &mut s.track_activity_indicators),
         ),
         row(
+            "Track activity indicator design:",
+            Dropdown(Choice::ActivityIndicator),
+        ),
+        row(
             "Match activity indicators to track color",
             Toggle(|s| &mut s.track_activity_colors),
         ),
         row("Show hidden tracks", Toggle(|s| &mut s.show_hidden_tracks)),
+        row("Timeline Grid / Bar Lines:", Header),
+        row("Maximum visible bar lines", BarLineLimit),
+        row(
+            "Keep bar lines visible at every zoom level",
+            Toggle(|s| &mut s.playlist_bar_lines_always_visible),
+        ),
+        row("Application:", Header),
         row(
             "Show CPU and RAM meters",
             Toggle(|s| &mut s.hardware_meters),
@@ -460,6 +494,8 @@ pub struct SettingsTab {
     /// Section headers the user has collapsed (all start open). This is UI state, so it is kept for the lifetime of
     /// the settings tab rather than saved as an application preference.
     collapsed_sections: HashSet<&'static str>,
+    /// In-progress numeric text, retained between frames while a field is being edited.
+    numeric_drafts: HashMap<Id, String>,
     /// `Calibrate` was tapped: the app starts the latency calibration and clears it.
     pub calibrate: bool,
     /// The MIDI input ports the `Input device:` menu lists ([`Self::set_midi_ports`]).
@@ -606,6 +642,31 @@ impl SettingsTab {
             .collect()
     }
 
+    /// Numeric settings share an editable string draft so partial input (including an empty field) survives frames.
+    /// On Android the native text editor supplies the IME; on desktop this is an ordinary egui text field.
+    fn numeric_field(
+        &mut self,
+        ui: &mut Ui,
+        id: Id,
+        rect: Rect,
+        current: u16,
+        range: std::ops::RangeInclusive<u16>,
+        max_chars: usize,
+    ) -> (Response, Option<u16>) {
+        let mut draft = self
+            .numeric_drafts
+            .remove(&id)
+            .unwrap_or_else(|| current.to_string());
+        let mut response = ui.put(rect, TextEdit::singleline(&mut draft).id(id));
+        crate::android_text::edit_number(&mut response, &mut draft, max_chars);
+        let lost_focus = response.lost_focus();
+        let value = numeric_draft_value(&draft, &range, lost_focus);
+        if response.has_focus() && !lost_focus {
+            self.numeric_drafts.insert(id, draft);
+        }
+        (response, value)
+    }
+
     /// Draws the tab in `page` (the menu panel's width, below its tab row) and applies the user's edits to `settings`;
     /// the app saves and applies what changed.
     pub fn show(&mut self, ui: &mut Ui, cx: &UiCtx, page: Rect, settings: &mut Settings) {
@@ -702,15 +763,17 @@ impl SettingsTab {
     ) {
         let (m, colors) = (cx.m, &cx.theme.colors);
         if let Some(topic) = crate::ui::help::setting(row.label) {
-            crate::ui::help::button(
-                ui,
-                Pos2::new(slot.left() - m.u(TOGGLE_OUT) - 32.0, slot.center().y - 15.0),
-                topic,
-            );
+            let rect = row_help_rect(slot, *m);
+            crate::ui::help::button_sized(ui, rect.min, topic, rect.width());
         }
         // Headers and the metronome row take the whole slot; the other rows are a control row, centred in it.
         let r = match row.kind {
-            Kind::Header | Kind::Level | Kind::Scaling | Kind::BufferSize | Kind::WaveformGap => {
+            Kind::Header
+            | Kind::Level
+            | Kind::Scaling
+            | Kind::BufferSize
+            | Kind::WaveformGap
+            | Kind::BarLineLimit => {
                 slot
             }
             _ => Rect::from_center_size(slot.center(), vec2(slot.width(), m.u(ROW_H))),
@@ -866,7 +929,7 @@ impl SettingsTab {
                     #[cfg(desktop)]
                     let sound_mode_tip = "STANDARD: general-purpose mode with broad device compatibility.\nMULTITRACK: experimental; FL-style per-input multitrack routing is not implemented yet. The buffer slider works in either mode.";
                     #[cfg(not(desktop))]
-                    let sound_mode_tip = "NATIVE: Android Oboe low-latency path (AAudio where recommended, OpenSL ES fallback).\nFAST: OpenSL ES, low-latency request, 256-frame callback target.\nSAFE: OpenSL ES, 1024-frame callback target.\nULTRA SAFE: OpenSL ES, 2048-frame callback target. Device limits may change actual buffers; diagnostics report accepted values. Higher buffers trade responsiveness for headroom. iOS retains its audio-session buffer.";
+                    let sound_mode_tip = "NATIVE: Oboe selects Android's modern low-latency path (AAudio where supported, with OpenSL ES fallback) and keeps the device's default queue.\nFAST: Requests a two-device-burst queue for minimum practical latency.\nSAFE: Requests four device bursts for additional scheduling headroom.\nULTRA SAFE: Requests eight device bursts for maximum queue headroom. The backend reports the actual accepted buffer and underruns. Larger buffers add playback latency; they do not reduce DSP workload. iOS retains its audio-session buffer.";
                     crate::ui::tooltip::tip(ui, button_rect, sound_mode_tip, None);
                 }
                 if matches!(choice, Choice::WaveformQuality) {
@@ -937,6 +1000,30 @@ impl SettingsTab {
                 });
                 s.vocal_waveform_offset_y = (value.clamp(0.0, 1.0) * 40.0).round() as u8;
             }
+            Kind::BarLineLimit => {
+                label(ui, before(button_rect), FontSize::Pt10);
+                let field = Rect::from_min_size(
+                    button_rect.right_center() - vec2(m.u(4.5), m.u(BUTTON_H / 2.0)),
+                    vec2(m.u(4.5), m.u(BUTTON_H)),
+                );
+                let (response, value) = self.numeric_field(
+                    ui,
+                    id.with("bar-line-limit"),
+                    field,
+                    s.playlist_bar_line_limit,
+                    1..=256,
+                    3,
+                );
+                if let Some(value) = value {
+                    s.playlist_bar_line_limit = value;
+                }
+                crate::ui::tooltip::tip(
+                    ui,
+                    response.rect,
+                    "Visual-only cap for main Playlist bar lines. The default is 24; changing it never changes clip timing or snapping.",
+                    None,
+                );
+            }
             Kind::BufferSize => {
                 let (line, body) = r.split_top_bottom_at_y(r.top() + m.u(LEVEL_LABEL_H));
                 let (room, value_room) =
@@ -972,7 +1059,7 @@ impl SettingsTab {
                 crate::ui::tooltip::tip(
                     ui,
                     r,
-                    "Chooses the output buffer target. Native uses the device default; smaller frame sizes reduce latency but increase CPU and dropout risk. The setting works independently of Sound Mode.",
+                    "Chooses an output-buffer target where supported. Smaller buffers reduce latency but leave less time to meet each audio deadline; buffer size does not reduce DSP workload. This desktop control is independent of Sound Mode.",
                     None,
                 );
             }
@@ -982,10 +1069,23 @@ impl SettingsTab {
                     button_rect.right_center() - vec2(m.u(5.0), m.u(BUTTON_H / 2.0)),
                     vec2(m.u(5.0), m.u(BUTTON_H)),
                 );
-                ui.scope(|ui| {
-                    ui.style_mut().override_font_id = Some(m.font_id(FontSize::Pt12));
-                    ui.put(port, DragValue::new(&mut s.mcp_port).range(1024..=65535));
-                });
+                let (response, value) = self.numeric_field(
+                    ui,
+                    id.with("mcp-port"),
+                    port,
+                    s.mcp_port,
+                    1024..=65535,
+                    5,
+                );
+                if let Some(value) = value {
+                    s.mcp_port = value;
+                }
+                crate::ui::tooltip::tip(
+                    ui,
+                    response.rect,
+                    "Numeric input for the MCP server port (1024–65535).",
+                    None,
+                );
             }
             Kind::McpToken => {
                 label(ui, before(button_rect), FontSize::Pt10);
@@ -1007,13 +1107,14 @@ impl SettingsTab {
                     ui.ctx().copy_text(s.mcp_token.clone());
                 }
                 let token_rect = r.with_max_x(copy.left() - m.u(MARGIN));
-                ui.put(
+                let mut response = ui.put(
                     token_rect,
                     TextEdit::singleline(&mut s.mcp_token)
                         .id(id.with("token"))
                         .password(true)
                         .hint_text("not generated"),
                 );
+                crate::android_text::edit_password(&mut response, &mut s.mcp_token, usize::MAX);
             }
             Kind::McpStatus => {
                 label(ui, before(button_rect), FontSize::Pt10);
@@ -1303,6 +1404,11 @@ impl Choice {
                 .enumerate()
                 .map(|(i, q)| (i, q.label().to_owned()))
                 .collect(),
+            Choice::ActivityIndicator => crate::ui::mini_mixer::ActivityStyle::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(i, style)| (i, style.label().to_owned()))
+                .collect(),
             Choice::SoundMode => SOUND_MODES
                 .iter()
                 .map(|&(id, label)| (usize::from(id), label.to_owned()))
@@ -1336,6 +1442,10 @@ impl Choice {
             Choice::SoundMode => usize::from(s.sound_mode),
             Choice::WaveformQuality => s.waveform_quality as usize,
             Choice::NoteStyle => s.piano_roll_note_style as usize,
+            Choice::ActivityIndicator => crate::ui::mini_mixer::ActivityStyle::ALL
+                .iter()
+                .position(|&style| style == s.track_activity_style)
+                .unwrap_or(1),
             // A theme of the user's is no built-in one.
             Choice::Theme if !s.custom_theme.is_empty() => usize::MAX,
             Choice::Theme => s.theme as usize,
@@ -1359,6 +1469,12 @@ impl Choice {
             }
             Choice::WaveformQuality => {
                 s.waveform_quality = crate::ui::waveform_quality::WaveformQuality::ALL
+                    .get(value)
+                    .copied()
+                    .unwrap_or_default()
+            }
+            Choice::ActivityIndicator => {
+                s.track_activity_style = crate::ui::mini_mixer::ActivityStyle::ALL
                     .get(value)
                     .copied()
                     .unwrap_or_default()
@@ -1572,8 +1688,10 @@ mod tests {
                 "Scale is currently limited to",
                 "Animation:",
                 "Show information buttons",
-                "Application:",
                 "Edit:",
+                "Timeline Grid / Bar Lines:",
+                "Maximum visible bar lines",
+                "Keep bar lines visible at every zoom level",
                 "Show Playlist envelopes",
                 "VOL / PAN colors",
                 "Piano Roll Note Style:",
@@ -1584,8 +1702,13 @@ mod tests {
                 "Keyboard in pickers",
                 "Continuous scrolling during playback",
                 "Track activity indicators",
+                "Track activity indicator design:",
                 "Match activity indicators to track color",
                 "Show hidden tracks",
+                "Timeline Grid / Bar Lines:",
+                "Maximum visible bar lines",
+                "Keep bar lines visible at every zoom level",
+                "Application:",
                 "Show CPU and RAM meters",
                 "Show performance overlay",
                 "Project version size limit:",
@@ -1643,6 +1766,69 @@ mod tests {
             if !matches!(r.kind, Kind::FixedDropdown(_)) {
                 assert_eq!(r.label.ends_with(':'), header || dropdown, "{}", r.label);
             }
+        }
+    }
+
+    #[test]
+    fn every_collapsible_section_has_at_least_one_control() {
+        let mut section_has_content = None;
+        for row in &ROWS {
+            if matches!(row.kind, Kind::Header) {
+                assert_ne!(section_has_content, Some(false), "empty section before {}", row.label);
+                section_has_content = Some(false);
+            } else if section_has_content.is_some() {
+                section_has_content = Some(true);
+            }
+        }
+        assert_eq!(section_has_content, Some(true));
+    }
+
+    #[test]
+    fn bar_line_limit_text_field_accepts_replacement_input() {
+        let mut rig = Rig::new();
+        let field_id = row_id(index("Maximum visible bar lines")).with("bar-line-limit");
+        let field = rig.rect_of(field_id);
+        rig.click(field.center());
+        rig.frame(vec![Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        }]);
+        rig.frame(vec![Event::Text("36".into())]);
+        assert_eq!(rig.settings.playlist_bar_line_limit, 36);
+    }
+
+    #[test]
+    fn numeric_drafts_accept_partial_input_then_validate_and_clamp_on_commit() {
+        let bars = 1..=256;
+        assert_eq!(numeric_draft_value("2", &bars, false), Some(2));
+        assert_eq!(numeric_draft_value("", &bars, false), None);
+        assert_eq!(numeric_draft_value("x", &bars, false), None);
+        assert_eq!(numeric_draft_value("0", &bars, false), None);
+        assert_eq!(numeric_draft_value("0", &bars, true), Some(1));
+        assert_eq!(numeric_draft_value("900", &bars, true), Some(256));
+
+        let port = 1024..=65535;
+        assert_eq!(numeric_draft_value("4321", &port, false), Some(4321));
+        assert_eq!(numeric_draft_value("22", &port, false), None);
+        assert_eq!(numeric_draft_value("22", &port, true), Some(1024));
+    }
+
+    #[test]
+    fn settings_help_targets_scale_with_the_ui_and_stay_centered_on_their_rows() {
+        for scale in [60, 80, 100, 125, 150, 200] {
+            let m = Metrics::from_pixels_per_point(1.0, scale);
+            let slot = Rect::from_min_size(
+                Pos2::new(100.0, 200.0),
+                vec2(m.u(20.0), m.u(2.0)),
+            );
+            let target = row_help_rect(slot, m);
+            assert!((target.width() - m.u(1.0)).abs() < 1e-4, "scale {scale}");
+            assert!((target.height() - m.u(1.0)).abs() < 1e-4, "scale {scale}");
+            assert!((target.center().x - (slot.left() - m.u(1.0))).abs() < 1e-4, "scale {scale}");
+            assert!((target.center().y - slot.center().y).abs() < 1e-4, "scale {scale}");
         }
     }
 
@@ -1757,6 +1943,45 @@ mod tests {
                 .enumerate()
                 .all(|(row, i)| i.row == row && i.col == 0)
         );
+    }
+
+    #[test]
+    fn activity_indicator_design_offers_five_styles_marks_and_stores_the_pick() {
+        use crate::ui::mini_mixer::ActivityStyle;
+
+        let mut rig = Rig::new();
+        assert_eq!(rig.settings.track_activity_style, ActivityStyle::DefaultSquare);
+        rig.click_row("Track activity indicator design:");
+        let items = popup_items(
+            Menu::Choice(Choice::ActivityIndicator),
+            &rig.settings,
+            &[],
+            &[],
+        );
+        assert_eq!(
+            items.iter().map(|item| &*item.label).collect::<Vec<_>>(),
+            [
+                "Small Pill (OG)",
+                "Default Square",
+                "FLM Rectangle",
+                "Triangle",
+                "Three Circles",
+            ]
+        );
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| item.current)
+                .map(|item| &*item.label)
+                .collect::<Vec<_>>(),
+            ["Default Square"]
+        );
+        // Picking a style changes only presentation; the existing activity toggle stays untouched.
+        let triangle = rig.rect_of(popup_id().with((0_usize, 3_usize))).center();
+        rig.click(triangle);
+        assert_eq!(rig.settings.track_activity_style, ActivityStyle::Triangle);
+        assert!(!rig.settings.track_activity_indicators);
+        assert!(rig.take_changed());
     }
 
     // Offscreen: the tab in a real context, driven by synthetic pointer events.

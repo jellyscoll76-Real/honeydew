@@ -59,7 +59,16 @@ impl Clips {
         }
         for (pad, span) in self.spans.iter().enumerate() {
             let rate = if span.sync { speed } else { 1.0 };
+            #[cfg(debug_assertions)]
+            let active_voices = self.sampler.active_voices(pad);
+            #[cfg(debug_assertions)]
+            let process_started = std::time::Instant::now();
             (self.sampler).process_at(pad, &mut buffer.left, &mut buffer.right, rate);
+            #[cfg(debug_assertions)]
+            crate::ui::playlist_diagnostics::audio_clip_process(
+                process_started.elapsed(),
+                active_voices,
+            );
         }
     }
 

@@ -47,7 +47,7 @@ impl Topic {
                 "High keeps the fullest current waveform detail. Balanced groups adjacent peaks; Performance draws sparse bars. All modes retain conservative peak ranges at overview zoom. This changes drawing geometry only, not sample quality, playback, recording, export, or clip timing. Phone performance depends on project size and device; no fixed FPS is guaranteed."
             }
             Self::SoundMode => {
-                "Native requests Oboe's recommended low-latency backend. Fast uses OpenSL ES with a 256-frame callback target. Safe and Ultra Safe request 1024/2048 frames without the low-latency performance request. The device may choose different actual sizes.\n\nChanging mode restarts real-time output and can briefly interrupt sound/reset active voices or effect tails. It does not change offline export quality. Smaller targets can reduce latency but may underrun on a busy device. These profiles apply to Android."
+                "All Android profiles use Oboe's automatic AAudio selection with OpenSL ES fallback and request low-latency performance. Native leaves the device queue at its default; Fast, Safe and Ultra Safe request queues of two, four and eight reported audio bursts. The backend may clamp or round these targets; diagnostics report the actual buffer, while Performance shows callback CPU load and underrun count.\n\nChanging mode reopens real-time output and may briefly interrupt audio or reset active voices/effect tails. Offline export and DSP quality are unchanged. Larger buffers add playback latency and headroom; they do not reduce DSP workload. These profiles apply to Android."
             }
             Self::Envelopes => {
                 "ON shows meaningful, edited Playlist VOL/PAN curves. OFF hides curves and editing outlines and prevents starting invisible Playlist point edits. It does not erase points, disable volume/pan processing, change the waveform's predicted audio, or prevent editing in the Audio Editor. Untouched clips do not draw curves. Defaults: volume yellow, pan cyan."
@@ -87,24 +87,30 @@ fn icons_visible(ctx: &egui::Context) -> bool {
 
 /// Row-local touch target: shares the parent layer and scroll clip, never floats above menus.
 pub fn button(ui: &mut egui::Ui, at: egui::Pos2, topic: Topic) {
+    button_sized(ui, at, topic, 30.0);
+}
+
+/// The scaled row variant keeps its hit target and icon geometry in the same UI units as the row.
+pub fn button_sized(ui: &mut egui::Ui, at: egui::Pos2, topic: Topic, size: f32) {
     let ctx = ui.ctx().clone();
     let key = Id::new("contextual-help-open");
     let response = icons_visible(&ctx).then(|| {
-        let rect = Rect::from_min_size(at, vec2(30.0, 30.0));
+        let rect = Rect::from_min_size(at, vec2(size, size));
+        let scale = size / 30.0;
         let response = ui.interact(rect, Id::new(("help-icon", topic.title())), Sense::click());
         let ink = Color32::from_rgb(185, 205, 220);
         let painter = ui.painter_at(ui.clip_rect());
         painter.circle(
             rect.center(),
-            8.0,
+            8.0 * scale,
             Color32::from_rgb(35, 43, 54),
-            Stroke::new(1.0, ink),
+            Stroke::new(scale, ink),
         );
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
             "i",
-            FontId::proportional(13.0),
+            FontId::proportional(13.0 * scale),
             ink,
         );
         response.widget_info(|| {

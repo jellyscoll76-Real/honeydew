@@ -574,6 +574,27 @@ impl Clips {
         }
 
         // The clips, the selected one last: on top, and first to take the pointer.
+        #[cfg(debug_assertions)]
+        let diagnostic_started = std::time::Instant::now();
+        #[cfg(debug_assertions)]
+        let total_clip_count: usize = app
+            .song
+            .channels
+            .iter()
+            .flat_map(|channel| &channel.lanes)
+            .map(|lane| lane.clips.len())
+            .sum();
+        #[cfg(debug_assertions)]
+        let examined_clip_count: usize = rows
+            .iter()
+            .map(|&(channel, lane, _)| {
+                app.song
+                    .channels
+                    .get(channel)
+                    .and_then(|channel| channel.lanes.get(lane))
+                    .map_or(0, |lane| lane.clips.len())
+            })
+            .sum();
         let mut blocks: Vec<(ClipRef, Rect)> = rows
             .iter()
             .flat_map(|&(channel, lane, row)| {
@@ -594,6 +615,15 @@ impl Clips {
             .filter(|(_, rect)| rect.intersects(grid))
             .collect();
         blocks.sort_by_key(|&(r, _)| Some(r) == self.selected);
+        #[cfg(debug_assertions)]
+        crate::ui::playlist_diagnostics::begin_playlist_frame(
+            total_clip_count,
+            examined_clip_count,
+            blocks.len(),
+            diagnostic_started.elapsed(),
+        );
+        #[cfg(debug_assertions)]
+        let mut diagnostic_painted = 0;
         if (!self.row.owns_pointer(pos) || self.envelopes.busy())
             && self
                 .envelopes
@@ -619,11 +649,17 @@ impl Clips {
         let current = self.current_clip(app);
         // The current clip's outline goes over every row and clip, after them all ([`paint_outline`]).
         let mut outline = None;
+        #[cfg(debug_assertions)]
+        let diagnostic_paint_started = std::time::Instant::now();
         for &(r, rect) in &blocks {
             // A clip being recorded shows only as its take's live bar (with its notes live: [`paint_live`]).
             let live =
                 |t: &LiveTake| (t.channel, t.lane, t.clip) == (r.channel, r.lane, Some(r.id));
             if let Some(clip) = find(app.song, r).filter(|_| !takes.iter().any(live)) {
+                #[cfg(debug_assertions)]
+                {
+                    diagnostic_painted += 1;
+                }
                 let silent =
                     preview.is_some_and(|k| (k.channel, k.lane, k.id) != (r.channel, r.lane, r.id));
                 let wave = audio_wave(&mut app.audio.samples, app.files, clip, tempo);
@@ -678,6 +714,11 @@ impl Clips {
                 landed = Some(Target::Clip(r, Part::Body));
             }
         }
+        #[cfg(debug_assertions)]
+        crate::ui::playlist_diagnostics::finish_clip_paint(
+            diagnostic_painted,
+            diagnostic_paint_started.elapsed(),
+        );
 
         for take in takes {
             let row = rows
@@ -918,6 +959,8 @@ impl Clips {
             .show(ui, "clip_button", sel, view, &labels, &app.cx);
         let button = clicked.and_then(|(i, center)| self.act(app, i, center, snap));
         self.follow_drag(ui, app, axis, drag_unit, rows);
+        #[cfg(debug_assertions)]
+        crate::ui::playlist_diagnostics::paint(&painter, grid, &app.cx);
         // A handle let go wobbles from the growth it had.
         if self.touch.is_none() && self.drag.is_none() {
             let let_go = self.held.take().map(|(part, t)| (part, now, grow(now - t)));
@@ -2232,9 +2275,13 @@ fn paint_clip(
             };
             sample(&stops, t).to_color32()
         };
+        #[cfg(debug_assertions)]
+        let pattern_started = std::time::Instant::now();
         notes(&painter, clip, steps, area, axis, ink, m);
         let ink = sample(&stops, if dim { 0.0 } else { CURVE_TINT }).to_color32();
         automation(&painter, clip, area, axis, ink, m);
+        #[cfg(debug_assertions)]
+        crate::ui::playlist_diagnostics::pattern_work(pattern_started.elapsed());
         if let Some(wave) = wave {
             waveform(&painter, clip, wave, area, axis, ink, m);
         }
@@ -2595,7 +2642,15 @@ fn stereo_wave_mesh(
     };
     if let Some(mesh) = WAVE_MESHES.with(|cache| {
         let mut cache = cache.borrow_mut();
+        #[cfg(debug_assertions)]
+        let before = cache.len();
         cache.retain(|entry| entry.data.strong_count() > 0 && entry.summary.strong_count() > 0);
+        #[cfg(debug_assertions)]
+        let stale = before.saturating_sub(cache.len());
+        #[cfg(debug_assertions)]
+        if stale > 0 {
+            crate::ui::playlist_diagnostics::waveform_mesh_evicted(stale);
+        }
         let at = cache.iter().position(|entry| {
             entry.data.ptr_eq(&std::sync::Arc::downgrade(&source.data))
                 && entry
@@ -2621,8 +2676,14 @@ fn stereo_wave_mesh(
         cache.push_back(hit);
         Some(mesh)
     }) {
+        #[cfg(debug_assertions)]
+        crate::ui::playlist_diagnostics::waveform_mesh(true);
         return mesh;
     }
+    #[cfg(debug_assertions)]
+    crate::ui::playlist_diagnostics::waveform_mesh(false);
+    #[cfg(debug_assertions)]
+    let rebuild_started = std::time::Instant::now();
     let mut mesh = Mesh::default();
     let stride = quality.stride(
         waveform_column_stride(
@@ -2686,6 +2747,12 @@ fn stereo_wave_mesh(
         }
     }
     // Shared immutable meshes: cache hits copy an Arc, never vertex/index buffers.
+    #[cfg(debug_assertions)]
+    crate::ui::playlist_diagnostics::waveform_mesh_rebuilt(
+        rebuild_started.elapsed(),
+        mesh.vertices.len(),
+        mesh_bytes(&mesh),
+    );
     let mesh = std::sync::Arc::new(mesh);
     // Four MiB / 256 entries maximum; many tiny clips must not thrash a 32-entry cache.
     const BUDGET: usize = 4 * 1024 * 1024;
@@ -2695,6 +2762,8 @@ fn stereo_wave_mesh(
     if retained_bytes <= BUDGET {
         WAVE_MESHES.with(|cache| {
             let mut cache = cache.borrow_mut();
+            #[cfg(debug_assertions)]
+            let mut evictions = 0;
             while cache.len() >= 256
                 || cache
                     .iter()
@@ -2711,6 +2780,14 @@ fn stereo_wave_mesh(
                     > BUDGET
             {
                 cache.pop_front();
+                #[cfg(debug_assertions)]
+                {
+                    evictions += 1;
+                }
+            }
+            #[cfg(debug_assertions)]
+            if evictions > 0 {
+                crate::ui::playlist_diagnostics::waveform_mesh_evicted(evictions);
             }
             cache.push_back(CachedWaveMesh {
                 data: std::sync::Arc::downgrade(&source.data),
