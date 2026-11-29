@@ -1,6 +1,6 @@
 name: Android APK
 
-# Branch pushes build a debug test APK (no release signing); manual runs can select an ABI, build type and sound bundle.
+# Branch pushes build a debug test APK (no release signing); manual runs can select ABI, variant, Rust profile and sound bundle.
 on:
   push:
     branches:
@@ -25,6 +25,14 @@ on:
         options:
           - release
           - debug
+      rust_profile:
+        description: Rust profile (dev enables debug-only diagnostics; android-release is optimized)
+        required: false
+        default: android-release
+        type: choice
+        options:
+          - dev
+          - android-release
       include_sounds:
         description: Bundle the large sound library in the APK (otherwise it downloads on first launch)
         required: false
@@ -97,10 +105,11 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ steps.sign.outputs.key_pass }}
           BUILD_TYPE: ${{ inputs.build_type || 'debug' }}
           ABI_MODE: ${{ inputs.abi || 'all' }}
+          RUST_PROFILE: ${{ inputs.rust_profile || 'android-release' }}
           INCLUDE_SOUNDS: ${{ inputs.include_sounds || 'false' }}
         run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.0.13004108"
-          args=(--abi "$ABI_MODE")
+          args=(--abi "$ABI_MODE" "--profile=$RUST_PROFILE")
           if [ "$BUILD_TYPE" = release ]; then
             args+=(--release)
           fi
