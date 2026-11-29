@@ -2642,7 +2642,15 @@ fn stereo_wave_mesh(
     };
     if let Some(mesh) = WAVE_MESHES.with(|cache| {
         let mut cache = cache.borrow_mut();
+        #[cfg(debug_assertions)]
+        let before = cache.len();
         cache.retain(|entry| entry.data.strong_count() > 0 && entry.summary.strong_count() > 0);
+        #[cfg(debug_assertions)]
+        let stale = before.saturating_sub(cache.len());
+        #[cfg(debug_assertions)]
+        if stale > 0 {
+            crate::ui::playlist_diagnostics::waveform_mesh_evicted(stale);
+        }
         let at = cache.iter().position(|entry| {
             entry.data.ptr_eq(&std::sync::Arc::downgrade(&source.data))
                 && entry
@@ -2674,6 +2682,8 @@ fn stereo_wave_mesh(
     }
     #[cfg(debug_assertions)]
     crate::ui::playlist_diagnostics::waveform_mesh(false);
+    #[cfg(debug_assertions)]
+    let rebuild_started = std::time::Instant::now();
     let mut mesh = Mesh::default();
     let stride = quality.stride(
         waveform_column_stride(
@@ -2737,6 +2747,12 @@ fn stereo_wave_mesh(
         }
     }
     // Shared immutable meshes: cache hits copy an Arc, never vertex/index buffers.
+    #[cfg(debug_assertions)]
+    crate::ui::playlist_diagnostics::waveform_mesh_rebuilt(
+        rebuild_started.elapsed(),
+        mesh.vertices.len(),
+        mesh_bytes(&mesh),
+    );
     let mesh = std::sync::Arc::new(mesh);
     // Four MiB / 256 entries maximum; many tiny clips must not thrash a 32-entry cache.
     const BUDGET: usize = 4 * 1024 * 1024;
@@ -2746,6 +2762,8 @@ fn stereo_wave_mesh(
     if retained_bytes <= BUDGET {
         WAVE_MESHES.with(|cache| {
             let mut cache = cache.borrow_mut();
+            #[cfg(debug_assertions)]
+            let mut evictions = 0;
             while cache.len() >= 256
                 || cache
                     .iter()
@@ -2762,6 +2780,14 @@ fn stereo_wave_mesh(
                     > BUDGET
             {
                 cache.pop_front();
+                #[cfg(debug_assertions)]
+                {
+                    evictions += 1;
+                }
+            }
+            #[cfg(debug_assertions)]
+            if evictions > 0 {
+                crate::ui::playlist_diagnostics::waveform_mesh_evicted(evictions);
             }
             cache.push_back(CachedWaveMesh {
                 data: std::sync::Arc::downgrade(&source.data),

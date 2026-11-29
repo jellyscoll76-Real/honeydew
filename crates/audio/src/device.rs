@@ -537,6 +537,12 @@ struct Shared {
     tick: AtomicU64,
     cpu: AtomicU32,
     underruns: AtomicU64,
+    #[cfg(target_os = "android")]
+    callback_count: AtomicU64,
+    #[cfg(target_os = "android")]
+    callback_ns_total: AtomicU64,
+    #[cfg(target_os = "android")]
+    callback_ns_max: AtomicU64,
     failed: AtomicBool,
     counting_in: AtomicBool,
     /// The last [`PingReport`], packed ([`pack`]); 0 = none.
@@ -1036,8 +1042,16 @@ impl<R: AudioRenderer> AudioOutput<R> {
             if let Some(now) = now.filter(|n| n.saturating_sub(self.diagnostic_at) >= 5_000_000_000)
             {
                 self.diagnostic_at = now;
+                let callback_count = self.shared.callback_count.swap(0, Ordering::AcqRel);
+                let callback_ns_total = self.shared.callback_ns_total.swap(0, Ordering::AcqRel);
+                let callback_ns_max = self.shared.callback_ns_max.swap(0, Ordering::AcqRel);
+                let callback_mean_us = if callback_count == 0 {
+                    0.0
+                } else {
+                    callback_ns_total as f64 / callback_count as f64 / 1_000.0
+                };
                 android_output::diagnostic(format!(
-                    "BanaForge audio: mode={:?} backend=Oboe/{:?} rate={}Hz callback={} frames buffer={} frames capacity={} frames callback_CPU_load={:.1}% hardware_xruns={:?} reported_xruns_or_deadline_misses={}",
+                    "BanaForge audio: mode={:?} backend=Oboe/{:?} rate={}Hz callback={} frames buffer={} frames capacity={} frames callback_CPU_load={:.1}% callback_count={} callback_mean_us={:.1} callback_max_us={:.1} hardware_xruns={:?} reported_xruns_or_deadline_misses={}",
                     self.buffer_mode,
                     stream.get_audio_api(),
                     stream.get_sample_rate(),
@@ -1045,6 +1059,9 @@ impl<R: AudioRenderer> AudioOutput<R> {
                     stream.get_buffer_size_in_frames(),
                     stream.get_buffer_capacity_in_frames(),
                     f32::from_bits(self.shared.cpu.load(Ordering::Acquire)) * 100.0,
+                    callback_count,
+                    callback_mean_us,
+                    callback_ns_max as f64 / 1_000.0,
                     stream.get_xrun_count(),
                     self.shared.underruns.load(Ordering::Acquire)
                 ));

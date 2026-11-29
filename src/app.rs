@@ -2170,6 +2170,8 @@ impl BanaForgeApp {
         ctx: &egui::Context,
         open: impl FnOnce(&Song, &SampleCache) -> Option<Box<dyn AudioSink>>,
     ) {
+        #[cfg(all(debug_assertions, target_os = "android"))]
+        let diagnostic_started = std::time::Instant::now();
         // #89: the performance overlay's frame time, from here.
         let started = (self.settings.performance_overlay).then(os_plugkit::time::Instant::now);
         // Before anything reads the input: the latches see the hide as the focus loss it is.
@@ -2996,6 +2998,13 @@ impl BanaForgeApp {
         }
         #[cfg(debug_assertions)]
         self.icon_sheet(ctx, &metrics);
+        #[cfg(all(debug_assertions, target_os = "android"))]
+        crate::ui::playlist_diagnostics::app_frame(
+            self.now,
+            diagnostic_started.elapsed(),
+            self.slots.performance.smoothed,
+            self.slots.performance.underruns,
+        );
         self.back_closes = !self.nav.overlays.is_empty() || crate::ui::modal_open(ctx);
     }
 

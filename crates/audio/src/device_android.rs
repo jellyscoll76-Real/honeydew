@@ -60,9 +60,24 @@ impl<R: AudioRenderer> AudioOutputCallback for Callback<R> {
                     *out = (clean(pair[0]), clean(pair[1]));
                 }
             });
+        // Count duration on the real-time callback, but defer diagnostic formatting/log I/O to snapshot_at.
+        let elapsed = start.elapsed();
+        let elapsed_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        self.state
+            .shared
+            .callback_count
+            .fetch_add(1, Ordering::Relaxed);
+        self.state
+            .shared
+            .callback_ns_total
+            .fetch_add(elapsed_ns, Ordering::Relaxed);
+        self.state
+            .shared
+            .callback_ns_max
+            .fetch_max(elapsed_ns, Ordering::Relaxed);
         // OpenSL ES may not expose xruns: report deadline misses instead, without calling them hardware xruns.
         if backend_xruns.is_none()
-            && start.elapsed().as_secs_f64() > frames as f64 / f64::from(rate.max(1))
+            && elapsed.as_secs_f64() > frames as f64 / f64::from(rate.max(1))
         {
             self.state.shared.underruns.fetch_add(1, Ordering::Relaxed);
         }
