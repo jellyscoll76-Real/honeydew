@@ -2197,6 +2197,35 @@ fn sections_are_saved_apart_and_a_song_with_none_writes_as_before() {
 }
 
 #[test]
+fn audio_clip_fades_round_trip_and_invalid_hdfd_is_preserved_as_unknown() {
+    let mut song = Song::default();
+    song.add_channel(ChannelKind::AudioClip);
+    let clip = song.channels[1].lanes[0].add_clip(0, 4.0);
+    clip.file.fade_in = 0.2;
+    clip.file.fade_out = 0.35;
+    let bytes = crate::flm::write(&song).unwrap();
+    assert_eq!(bytes.windows(4).filter(|window| *window == b"HDFd").count(), 1);
+    let read = crate::flm::read(&bytes).unwrap();
+    let clip = &read.channels[1].lanes[0].clips[0];
+    assert!((clip.file.fade_in - 0.2).abs() < 1e-7);
+    assert!((clip.file.fade_out - 0.35).abs() < 1e-7);
+
+    let mut bad = Song::default();
+    bad.add_channel(ChannelKind::AudioClip);
+    bad.channels[1].lanes[0].add_clip(0, 4.0).file.unknown_chunks.push(
+        crate::song::RawChunk {
+            id: *b"HDFd",
+            payload: [99u16.to_le_bytes().as_slice(), &[0; 8]].concat(),
+        },
+    );
+    let read = crate::flm::read(&crate::flm::write(&bad).unwrap()).unwrap();
+    assert_eq!(
+        read.channels[1].lanes[0].clips[0].file.unknown_chunks,
+        bad.channels[1].lanes[0].clips[0].file.unknown_chunks
+    );
+}
+
+#[test]
 fn vocal_lyrics_and_pitch_curves_round_trip_in_a_clip_extension() {
     let mut song = Song::default();
     song.add_channel(ChannelKind::Synth(SynthKind::VocalSynth));

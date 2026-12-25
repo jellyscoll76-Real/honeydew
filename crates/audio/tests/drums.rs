@@ -89,6 +89,23 @@ fn the_level_law_is_66_v_to_the_0_6_minus_60_db() {
 }
 
 #[test]
+fn per_frame_gain_is_applied_without_changing_the_voice_position() {
+    let mut plain = PadSampler::new(vec![pad(dc(1000))], RATE);
+    let mut gained = PadSampler::new(vec![pad(dc(1000))], RATE);
+    plain.hit(0, 1.0, 0.5, 1.0);
+    gained.hit(0, 1.0, 0.5, 1.0);
+    let (mut a_l, mut a_r, mut b_l, mut b_r) = ([0.0; 8], [0.0; 8], [0.0; 8], [0.0; 8]);
+    plain.process(0, &mut a_l, &mut a_r);
+    gained.process_at_with_gain(0, &mut b_l, &mut b_r, 1.0, |frame| frame as f32 / 8.0);
+    for i in 0..8 {
+        let gain = i as f32 / 8.0;
+        assert!(close(b_l[i], a_l[i] * gain, 1e-7));
+        assert!(close(b_r[i], a_r[i] * gain, 1e-7));
+    }
+    assert_eq!(plain.active_voices(0), gained.active_voices(0));
+}
+
+#[test]
 fn hit_pitch_spans_an_octave_each_way() {
     assert_eq!(hit_pitch(0), 0.5);
     assert!(close(hit_pitch(0x7FFF), 1.0, 1e-4));

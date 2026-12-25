@@ -1,5 +1,6 @@
-//! The audio clip editor: an audio clip's sample drawn as a waveform under its three envelope lanes `VOL`, `PAN`,
-//! `SPEED` (clip keys ±1/±2/±3, the slot's Level, Pan and Speed at value/65535), on the automation editor's frame
+//! The audio clip editor: an audio clip's sample drawn as a waveform under its `VOL`, `PAN` and `SPEED` envelope lanes
+//! (clip keys ±1/±2/±3, the slot's Level, Pan and Speed at value/65535), plus a `FADE` page with clip-edge sliders, on
+//! the automation editor's frame
 //! ([`crate::ui::automation::geom`]).
 //!
 //! - **Layout.** The frame's 1.65 U ruler row with the Snap cell, 127 fixed rows, horizontal scroll and zoom only, the
@@ -82,13 +83,13 @@ use crate::ui::region::{self, RegionOp, TimeRange};
 use crate::ui::scroller::{self, Axis, Scroller, X};
 use crate::ui::step_seq::pop_in;
 use crate::ui::timeline::{self, KnobGesture, PlayheadKnob, RangeRuler, RangeSelect};
-use crate::ui::widgets::{self, Bar, ItemList, SnapTouch, item_list_index};
+use crate::ui::widgets::{self, Bar, Control, ItemList, ParamMenu, SnapTouch, item_list_index};
 use crate::ui::{UiCtx, gesture, pinch_press, primary_down_live};
 
-/// The lane list, top to bottom: lane i edits the clip's envelope key ±(i + 1).
+/// The page list, top to bottom: VOL/PAN/SPEED edit envelope keys ±1/±2/±3; FADE edits the clip edges.
 pub(crate) mod volume;
 
-pub const LANES: [&str; 3] = ["VOL", "PAN", "SPEED"];
+pub const LANES: [&str; 4] = ["VOL", "PAN", "SPEED", "FADE"];
 /// Beat marks are never closer than this, in U.
 pub const MARK_GAP: f32 = 2.4;
 /// The waveform colour: `text` mixed this much with the channel colour's rest, at [`WAVE_ALPHA`].
@@ -139,6 +140,13 @@ pub enum Action {
     Points { key: PointKey, points: Vec<Point> },
     /// The sample-length handle's release: the length L in beats and the STR1 ratio (SYNC goes on).
     Stretch { len_beats: f64, ratio: f64 },
+    /// A clip's separate fade lengths as fractions of its visible span (each 0..=0.5). `final_edit` closes the slider
+    /// gesture into one undo step and one audio-engine handover.
+    Fades {
+        fade_in: f32,
+        fade_out: f32,
+        final_edit: bool,
+    },
     /// The ruler's range, as the song's play loop.
     PlayLoop(Option<(u32, u32)>),
     /// A ruler tap: the song tick to seek to (the app stops instead while playing).
@@ -400,6 +408,23 @@ pub fn apply(song: &mut Song, at: At, action: &Action) -> bool {
             }
             changed
         }
+        &Action::Fades {
+            fade_in,
+            fade_out,
+            ..
+        } => {
+            let clamp = |value: f32| {
+                if value.is_finite() {
+                    value.clamp(0.0, 0.5)
+                } else {
+                    0.0
+                }
+            };
+            let (fade_in, fade_out) = (clamp(fade_in), clamp(fade_out));
+            let changed = (clip.file.fade_in, clip.file.fade_out) != (fade_in, fade_out);
+            (clip.file.fade_in, clip.file.fade_out) = (fade_in, fade_out);
+            changed
+        }
         &Action::Stretch { len_beats, ratio } => {
             let Some(slot) = clip.file.sample.as_deref_mut() else {
                 return false;
@@ -550,7 +575,7 @@ struct Stretch {
 /// The audio clip editor's state (module docs).
 #[derive(Default)]
 pub struct AudioEditor {
-    /// The current envelope lane, an index of [`LANES`].
+    /// The current envelope/fade page, an index of [`LANES`].
     pub lane: usize,
     pub snap: Snap,
     /// Each clip's view, by (channel, lane, clip id).
@@ -575,6 +600,8 @@ pub struct AudioEditor {
     stretch: Stretch,
     /// The stretch handle's touch box as last drawn.
     handle: Option<Rect>,
+    /// A fade slider drag in progress; its edits stay one undo step and rebuild the engine once on release.
+    fade_drag: Option<At>,
     /// The view's scroll and zoom controller.
     scroller: Scroller,
 }
@@ -610,6 +637,7 @@ impl AudioEditor {
     pub(crate) fn end_touch(&mut self) {
         self.gesture = Gesture::Idle;
         self.paste = None;
+        self.fade_drag = None;
         (self.stretch.len, self.stretch.origin, self.stretch.pressed) = (None, None, None);
     }
 
@@ -648,11 +676,17 @@ impl AudioEditor {
         let list = ItemList::new(id.with("lanes"), f.column, &LANES, Bar::Right, ink);
         item_list_index(ui, cx, &list, &mut lane);
         self.lane = lane;
+        let fade_lane = self.lane == 3;
 
-        // The selection follows the clip, the lane and their points.
-        let key = PointKey::Envelope(self.lane as i16);
+        // The selection follows the clip, the lane and their points. FADE is a dedicated clip property, not an
+        // envelope lane, so its page has no point selection.
+        let key = PointKey::Envelope(self.lane.min(2) as i16);
         let max = key.max();
-        let mut pts = points::points(clip, key);
+        let mut pts = if fade_lane {
+            Vec::new()
+        } else {
+            points::points(clip, key)
+        };
         if (self.seen.as_ref()).is_none_or(|s| s.0 != at || s.1 != self.lane || s.2 != pts) {
             if self.seen.as_ref().is_some_and(|s| s.0 != at) {
                 // Another clip's view: a fling of the last one stops.
@@ -686,7 +720,7 @@ impl AudioEditor {
         // The gestures: the grid's first, then the widgets over it.
         let grid = ui.interact(f.grid, id.with("grid"), Sense::click_and_drag());
         crate::ui::focus::register(ui, grid.id, grid.rect, crate::ui::focus::Kind::Container);
-        let edit = if self.shaping.is_none() {
+        let edit = if !fade_lane && self.shaping.is_none() {
             self.grid_input(ui, &grid, &f, axis, &pts, max, snap, m, now)
         } else {
             None
@@ -812,7 +846,7 @@ impl AudioEditor {
         }
         let line_w = LINE_PX * px;
         let menu = c.menu_fill.to_color32();
-        for other in (0..LANES.len()).filter(|&k| k != self.lane) {
+        for other in (0..3).filter(|&k| k != self.lane) {
             let key = PointKey::Envelope(other as i16);
             curve(
                 &gp,
@@ -855,6 +889,19 @@ impl AudioEditor {
             }
         }
         self.paint_points(&gp, cx, &f, axis, &shown, max, ink, now);
+        if fade_lane {
+            self.fade_controls(
+                ui,
+                cx,
+                &f,
+                id,
+                at,
+                clip.file.fade_in,
+                clip.file.fade_out,
+                ink,
+                &mut out,
+            );
+        }
         let boxing = if let Gesture::Marquee { from, to } = self.gesture {
             let r = Rect::from_two_pos(from, to);
             let text = c.text.to_color32();
@@ -945,7 +992,7 @@ impl AudioEditor {
                 out.push(Action::SetPlayhead(region::seek_tick(Some(clip), tick)));
             }
         }
-        if let Some((op, range)) = r.pick {
+        if !fade_lane && let Some((op, range)) = r.pick {
             out.push(Action::Region {
                 key,
                 op,
@@ -968,13 +1015,15 @@ impl AudioEditor {
         timeline::playhead_line(&line, f.grid, x, cx);
 
         // Over the grid: the floating row, `Paste`, the Snap button and its menu.
-        self.row.covered = t.covered || self.shaping.is_some();
-        if let Some((new, sel)) = self.floating_row(ui, cx, &f, axis, &pts, max, boxing) {
-            self.commit(at, key, new, sel, Anim::Wobble, now, &mut out);
-        }
-        if let Some((new, sel)) = self.paste_button(ui, cx, (&f, axis), &pts, max, snap) {
-            self.quiet = false;
-            self.commit(at, key, new, sel, Anim::Pop, now, &mut out);
+        self.row.covered = t.covered || self.shaping.is_some() || fade_lane;
+        if !fade_lane {
+            if let Some((new, sel)) = self.floating_row(ui, cx, &f, axis, &pts, max, boxing) {
+                self.commit(at, key, new, sel, Anim::Wobble, now, &mut out);
+            }
+            if let Some((new, sel)) = self.paste_button(ui, cx, (&f, axis), &pts, max, snap) {
+                self.quiet = false;
+                self.commit(at, key, new, sel, Anim::Pop, now, &mut out);
+            }
         }
         self.snap_button(ui, id, f.snap, ink, cx);
         // The playhead knob over them all, the Snap button too, which it overhangs at beat 0 (the playhead line's
@@ -995,6 +1044,90 @@ impl AudioEditor {
             ui.ctx().request_repaint();
         }
         out
+    }
+
+    /// Two clip-edge fades, separate from the sample's VOL automation. The waveform remains based on real source
+    /// peaks; the controls edit the playback envelope in the same project undo funnel as other clip edits.
+    #[allow(clippy::too_many_arguments)]
+    fn fade_controls(
+        &mut self,
+        ui: &mut Ui,
+        cx: &UiCtx,
+        f: &Frame,
+        id: Id,
+        at: At,
+        fade_in: f32,
+        fade_out: f32,
+        ink: Color32,
+        out: &mut Vec<Action>,
+    ) {
+        let m = cx.m;
+        let available = f.value.shrink(m.u(0.5));
+        let height = available.height().min(m.u(7.0));
+        let panel_width = ((available.width() - m.u(0.8)).max(0.0) / 2.0).min(m.u(3.5));
+        if height < m.u(2.5) || panel_width < m.u(1.5) {
+            return;
+        }
+        let gap = (available.width() - 2.0 * panel_width).max(0.0);
+        let center_y = available.center().y;
+        let centers = [
+            available.left() + panel_width * 0.5 + gap * 0.25,
+            available.left() + panel_width * 1.5 + gap * 0.75,
+        ];
+        let panel = |center_x: f32| {
+            Rect::from_center_size(
+                eframe::egui::pos2(center_x, center_y),
+                eframe::egui::vec2(panel_width, height),
+            )
+        };
+        let rectangles = centers.map(panel);
+        let fill = cx.theme.colors.module_fill.to_color32().gamma_multiply(0.94);
+        for rect in rectangles {
+            ui.painter().rect_filled(rect, m.u(0.12), fill);
+        }
+        let mut incoming = if fade_in.is_finite() {
+            fade_in.clamp(0.0, 0.5) * 2.0
+        } else {
+            0.0
+        };
+        let mut outgoing = if fade_out.is_finite() {
+            fade_out.clamp(0.0, 0.5) * 2.0
+        } else {
+            0.0
+        };
+        let mut control = |name: &'static str, value: &mut f32, rect: Rect| {
+            let mut control = Control::new(id.with(("clip fade", at, name)), rect, name, ink, 0.0);
+            control.value_text = true;
+            control.menu = ParamMenu::Off;
+            widgets::v_slider(ui, cx, &control, value, |v| {
+                format!("{:.0}%", v.clamp(0.0, 1.0) * 50.0)
+            })
+        };
+        let in_response = control("Fade In", &mut incoming, rectangles[0]);
+        let out_response = control("Fade Out", &mut outgoing, rectangles[1]);
+        let changed = in_response.changed() || out_response.changed();
+        let dragging = in_response.dragged() || out_response.dragged();
+        let stopped = in_response.drag_stopped() || out_response.drag_stopped();
+        if dragging {
+            self.fade_drag = Some(at);
+        }
+        if changed {
+            out.push(Action::Fades {
+                fade_in: incoming * 0.5,
+                fade_out: outgoing * 0.5,
+                final_edit: !dragging,
+            });
+            if !dragging {
+                self.fade_drag = None;
+            }
+        } else if stopped && self.fade_drag == Some(at) {
+            out.push(Action::Fades {
+                fade_in: incoming * 0.5,
+                fade_out: outgoing * 0.5,
+                final_edit: true,
+            });
+            self.fade_drag = None;
+        }
     }
 
     /// A gesture's final points: they and their selection become the editor's, and the edit goes out.

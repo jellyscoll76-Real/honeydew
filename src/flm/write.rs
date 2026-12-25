@@ -615,6 +615,23 @@ fn write_clip(
             Ok(())
         })?;
     }
+    if kind == LaneKind::Audio {
+        let fade = |value: f32| {
+            if value.is_finite() {
+                value.clamp(0.0, 0.5)
+            } else {
+                0.0
+            }
+        };
+        let (fade_in, fade_out) = (fade(clip.file.fade_in), fade(clip.file.fade_out));
+        if fade_in > 0.0 || fade_out > 0.0 {
+            writer.chunk(*b"HDFd", |writer| {
+                writer.u16(1)?;
+                writer.f32(fade_in)?;
+                writer.f32(fade_out)
+            })?;
+        }
+    }
     if !clip.file.vocal_notes.is_empty() {
         writer.chunk(*b"HDVo", |writer| {
             if clip.file.vocal_notes.len() > 16_384 {

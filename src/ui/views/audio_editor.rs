@@ -85,9 +85,13 @@ pub fn show(state: &mut State, ui: &mut egui::Ui, app: &mut AppCtx, channel: usi
             Action::Region { .. } => state.request = Some((at, action)),
             action => {
                 let final_points = matches!(action, Action::Points { .. });
+                let fade_final = match &action {
+                    Action::Fades { final_edit, .. } => Some(*final_edit),
+                    _ => None,
+                };
                 let changed = audio_editor::apply(app.song, at, &action);
-                if changed || (final_points && state.live.is_some()) {
-                    app.song_edited(true);
+                if changed || (final_points && state.live.is_some()) || fade_final == Some(true) {
+                    app.song_edited(fade_final.unwrap_or(true));
                 }
                 if final_points {
                     state.live = None;

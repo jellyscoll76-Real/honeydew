@@ -15,6 +15,7 @@ def abisEnv = providers.environmentVariable('BANAFORGE_ANDROID_ABIS').orNull ?: 
 def activeAbis = abisEnv.split(',').collect { it.trim() }.findAll { !it.isEmpty() }
 def splitAbis = (findProperty('splitAbis') ?: 'false').toString().toBoolean()
 def isBaseApk = !(providers.environmentVariable('BANAFORGE_ANDROID_BASE').orNull ?: '').isEmpty()
+def debugKeystorePath = providers.environmentVariable('ANDROID_DEBUG_KEYSTORE_FILE').orNull
 
 android {
     namespace = 'dev.daijro.banaforge'
@@ -53,7 +54,10 @@ android {
 
     signingConfigs {
         debug {
-            storeFile = rootProject.file('debug.keystore')
+            storeFile = debugKeystorePath ? file(debugKeystorePath) : rootProject.file('debug.keystore')
+            storePassword = providers.environmentVariable('ANDROID_DEBUG_KEYSTORE_PASSWORD').orNull ?: 'android'
+            keyAlias = providers.environmentVariable('ANDROID_DEBUG_KEY_ALIAS').orNull ?: 'androiddebugkey'
+            keyPassword = providers.environmentVariable('ANDROID_DEBUG_KEY_PASSWORD').orNull ?: 'android'
         }
         release {
             storeFile = file(providers.environmentVariable('ANDROID_KEYSTORE_FILE').orNull ?: 'missing-release-keystore.jks')

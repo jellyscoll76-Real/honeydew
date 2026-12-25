@@ -20,7 +20,7 @@ on:
       build_type:
         description: APK variant (debug is debuggable for phone crash capture)
         required: false
-        default: release
+        default: debug
         type: choice
         options:
           - release
@@ -58,7 +58,7 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '21'
+          java-version: '17'
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools'
@@ -97,8 +97,34 @@ jobs:
             echo "key_pass=banaforge-ci" >> "$GITHUB_OUTPUT"
           fi
           echo "keystore=$ks" >> "$GITHUB_OUTPUT"
+      - name: Prepare persistent debug signing key
+        id: debug-sign
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_type == 'debug' }}
+        env:
+          ANDROID_DEBUG_KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
+          ANDROID_DEBUG_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_DEBUG_KEYSTORE_PASSWORD }}
+          ANDROID_DEBUG_KEY_ALIAS: ${{ secrets.ANDROID_DEBUG_KEY_ALIAS }}
+          ANDROID_DEBUG_KEY_PASSWORD: ${{ secrets.ANDROID_DEBUG_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$ANDROID_DEBUG_KEYSTORE_BASE64" ] || [ -z "$ANDROID_DEBUG_KEYSTORE_PASSWORD" ] || \
+             [ -z "$ANDROID_DEBUG_KEY_ALIAS" ] || [ -z "$ANDROID_DEBUG_KEY_PASSWORD" ]; then
+            echo "Persistent Debug signing secrets are required; refusing to create a one-off signing key." >&2
+            exit 1
+          fi
+          umask 077
+          ks="$RUNNER_TEMP/banaforge-debug.jks"
+          printf '%s' "$ANDROID_DEBUG_KEYSTORE_BASE64" | base64 --decode > "$ks"
+          keytool -list -keystore "$ks" -storepass "$ANDROID_DEBUG_KEYSTORE_PASSWORD" \
+            -alias "$ANDROID_DEBUG_KEY_ALIAS" >/dev/null 2>&1
+          cp -p "$ks" android/debug.keystore
+          echo "keystore=$PWD/android/debug.keystore" >> "$GITHUB_OUTPUT"
       - name: Build Android APK
         env:
+          ANDROID_DEBUG_KEYSTORE_FILE: ${{ steps.debug-sign.outputs.keystore }}
+          ANDROID_DEBUG_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_DEBUG_KEYSTORE_PASSWORD }}
+          ANDROID_DEBUG_KEY_ALIAS: ${{ secrets.ANDROID_DEBUG_KEY_ALIAS }}
+          ANDROID_DEBUG_KEY_PASSWORD: ${{ secrets.ANDROID_DEBUG_KEY_PASSWORD }}
           ANDROID_KEYSTORE_FILE: ${{ steps.sign.outputs.keystore }}
           ANDROID_KEYSTORE_PASSWORD: ${{ steps.sign.outputs.keystore_pass }}
           ANDROID_KEY_ALIAS: ${{ steps.sign.outputs.key_alias }}
@@ -139,7 +165,7 @@ jobs:
           apks=(target/banaforge-android-*.apk)
           [ "${#apks[@]}" -eq 1 ] || { echo "Expected one APK, found ${#apks[@]}"; exit 1; }
           apk=${apks[0]}
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$apk" | tee -a "$GITHUB_STEP_SUMMARY"
           "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk" | sed -n '1,5p'
           python3 - "$apk" <<'PY'
           import sys, zipfile
@@ -153,7 +179,7 @@ jobs:
           echo "APK: \`$apk\`" >> "$GITHUB_STEP_SUMMARY"
       - name: Remove temporary signing keys
         if: always()
-        run: rm -f "$RUNNER_TEMP/banaforge-release.jks" android/debug.keystore
+        run: rm -f "$RUNNER_TEMP/banaforge-release.jks" "$RUNNER_TEMP/banaforge-debug.jks" android/debug.keystore
       - uses: actions/upload-artifact@v4
         with:
           name: banaforge-android-apk

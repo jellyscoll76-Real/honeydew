@@ -434,6 +434,19 @@ impl PadSampler {
     /// [`Self::process`] with the voices stepping through the sample `rate` times as fast: a SYNC audio clip resampled
     /// by the live tempo over the tempo its sample is stretched for (BanaForge change, #126), its pitch moving with it.
     pub fn process_at(&mut self, pad: usize, left: &mut [f32], right: &mut [f32], rate: f64) {
+        self.process_at_with_gain(pad, left, right, rate, |_| 1.0);
+    }
+
+    /// [`Self::process_at`] multiplied by a caller-supplied gain for each output frame. The callback runs on the audio
+    /// thread and must be bounded, allocation-free and non-blocking.
+    pub fn process_at_with_gain(
+        &mut self,
+        pad: usize,
+        left: &mut [f32],
+        right: &mut [f32],
+        rate: f64,
+        gain: impl Fn(usize) -> f32,
+    ) {
         let soloed = self.soloed;
         let Some(p) = self.pads.get(pad) else { return };
         let Some(sample) = &p.sample else {
@@ -466,7 +479,7 @@ impl PadSampler {
         let data = sample.channels();
         let voices = &mut self.voices[pad * VOICES_PER_PAD..][..VOICES_PER_PAD];
         for voice in voices.iter_mut().filter(|v| v.active) {
-            for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            for (index, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
                 if voice.pos > last {
                     voice.active = false;
                     break;
@@ -491,8 +504,9 @@ impl PadSampler {
                     break;
                 }
                 let (reverse, pos) = (voice.reverse, voice.pos);
-                *l += read(data[0], frames, pos, reverse) * voice.env * voice.gain[0] * out[0];
-                *r += read(data[1], frames, pos, reverse) * voice.env * voice.gain[1] * out[1];
+                let gain = gain(index).clamp(0.0, 1.0);
+                *l += read(data[0], frames, pos, reverse) * voice.env * voice.gain[0] * out[0] * gain;
+                *r += read(data[1], frames, pos, reverse) * voice.env * voice.gain[1] * out[1] * gain;
                 voice.pos += step * voice.pitch;
                 voice.age += 1;
             }

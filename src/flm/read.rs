@@ -1150,6 +1150,16 @@ impl Reader {
                     self.charge(2 * child.payload.len(), &child.path)?;
                     clip.file.pan_shapes = shapes(child.payload);
                 }
+                b"HDFd" if kind == LaneKind::Audio => {
+                    self.charge(child.payload.len(), &child.path)?;
+                    match audio_fades(child.payload) {
+                        Some((fade_in, fade_out)) => {
+                            clip.file.fade_in = fade_in;
+                            clip.file.fade_out = fade_out;
+                        }
+                        None => self.unknown(&child, &mut clip.file.unknown_chunks)?,
+                    }
+                }
                 b"HDVo" => {
                     self.charge(2 * child.payload.len(), &child.path)?;
                     match vocal_notes(child.payload) {
@@ -1246,6 +1256,17 @@ fn vocal_notes(payload: &[u8]) -> Option<Vec<VocalNoteState>> {
         });
     }
     (reader.remaining() == 0).then_some(notes)
+}
+
+/// An `HDFd`: version 1 and two finite fade fractions. Invalid data is kept as an unknown chunk.
+fn audio_fades(payload: &[u8]) -> Option<(f32, f32)> {
+    if payload.len() != 10 || u16::from_le_bytes(payload[..2].try_into().ok()?) != 1 {
+        return None;
+    }
+    let fade_in = f32::from_le_bytes(payload[2..6].try_into().ok()?);
+    let fade_out = f32::from_le_bytes(payload[6..10].try_into().ok()?);
+    (fade_in.is_finite() && fade_out.is_finite())
+        .then_some((fade_in.clamp(0.0, 0.5), fade_out.clamp(0.0, 0.5)))
 }
 
 /// An `HDSh` (`flm::write`): 6-byte records of u32 tick, u8 shape, u8 tension. An unknown shape is skipped, a tension
