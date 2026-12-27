@@ -1068,7 +1068,7 @@ pub static MODULES: &[ModuleSpec] = &[
     ModuleSpec::effect(
         26,
         "Analyzer",
-        "Analyzer",
+        "Advanced Analyzer",
         false,
         ANALYZER,
         &[

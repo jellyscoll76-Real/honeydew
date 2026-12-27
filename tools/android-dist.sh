@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build an Android APK for 64-bit and/or 32-bit ARM with optional bundled sounds.
-# Release signing uses environment variables, never checked-in keys.
+# Release signing uses environment variables, never checked-in keys. Debug builds use the local ignored android/debug.keystore.
+# Debug versionCode defaults to 500030 (override with BANAFORGE_ANDROID_VERSION_CODE).
 # --base leaves the sounds out (-base.apk): the app downloads them from the sound library's release (#66).
 # --abi arm64-v8a|armeabi-v7a|all narrows native targets (arm64-v8a cuts native .so weight ~45% and halves compile time).
 set -eu
@@ -111,7 +112,16 @@ fi
 
 # Packaged afresh: Gradle's incremental packaging would keep the space of the sounds a --base build drops.
 rm -rf "$BANAFORGE_ANDROID_BUILD_DIR/outputs/apk/$variant"
-android/gradlew -p android --no-daemon "$task"
+if [ "$variant" = debug ]; then
+    version_code=${BANAFORGE_ANDROID_VERSION_CODE:-500030}
+    case "$version_code" in
+        ''|*[!0-9]*) echo 'BANAFORGE_ANDROID_VERSION_CODE must be an integer above 500029' >&2; exit 2 ;;
+    esac
+    [ "$version_code" -gt 500029 ] || { echo 'Debug versionCode must be above 500029' >&2; exit 2; }
+    android/gradlew -p android --no-daemon "-PbanaforgeVersionCode=$version_code" "$task"
+else
+    android/gradlew -p android --no-daemon "$task"
+fi
 
 apk=$BANAFORGE_ANDROID_BUILD_DIR/outputs/apk/$variant/app-$variant.apk
 "$sdk_tools/apksigner" verify "$apk"

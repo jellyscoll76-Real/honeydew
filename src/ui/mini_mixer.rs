@@ -24,7 +24,8 @@
 //! nor labels); the expanded meters are drawn under the level slider, the left peak on the lower bar.
 
 use banaforge_audio::device::ModuleMeter;
-use eframe::egui::{Align2, Color32, Id, Rect, Shape, Stroke, Ui, UiBuilder, pos2, vec2};
+use eframe::egui::{Align2, Color32, Id, Painter, Rect, Shape, Stroke, Ui, UiBuilder, pos2, vec2};
+use serde::{Deserialize, Serialize};
 
 use crate::icons::{draw_icon, icon_edge};
 use crate::metrics::{FontSize, Metrics};
@@ -73,6 +74,86 @@ const PRESSED_GROWTH: f32 = 1.05;
 const METER_INSET: f32 = 0.5;
 const METER_BOTTOM: f32 = 0.25;
 const METER_SHARE: f32 = 1.0 / 8.0;
+
+/// The visual-only shape used for the Playlist's output activity light.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActivityStyle {
+    SmallPill,
+    #[default]
+    DefaultSquare,
+    FlmRectangle,
+    Triangle,
+    ThreeCircles,
+}
+
+impl ActivityStyle {
+    pub const ALL: [Self; 5] = [
+        Self::SmallPill,
+        Self::DefaultSquare,
+        Self::FlmRectangle,
+        Self::Triangle,
+        Self::ThreeCircles,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SmallPill => "Small Pill (OG)",
+            Self::DefaultSquare => "Default Square",
+            Self::FlmRectangle => "FLM Rectangle",
+            Self::Triangle => "Triangle",
+            Self::ThreeCircles => "Three Circles",
+        }
+    }
+
+    /// Paints one style inside the same bounded activity area; intensity and color are supplied by the existing meter.
+    fn paint(self, painter: &Painter, area: Rect, color: Color32, m: &Metrics) {
+        match self {
+            Self::SmallPill => {
+                let pill = Rect::from_center_size(
+                    area.center(),
+                    vec2(area.width() * 0.42, area.height() * 0.84),
+                );
+                painter.rect_filled(pill, pill.width() * 0.5, color);
+            }
+            Self::DefaultSquare => {
+                let edge = area.width().min(area.height()) * 0.92;
+                let square = Rect::from_center_size(area.center(), vec2(edge, edge));
+                painter.rect_filled(square, m.u(0.06).min(edge * 0.12), color);
+            }
+            Self::FlmRectangle => {
+                let rectangle = Rect::from_center_size(
+                    area.center(),
+                    vec2(area.width() * 0.68, area.height() * 0.94),
+                );
+                painter.rect_filled(rectangle, m.u(0.04).min(rectangle.width() * 0.08), color);
+            }
+            Self::Triangle => {
+                let half_w = area.width() * 0.46;
+                let half_h = area.height() * 0.45;
+                painter.add(Shape::convex_polygon(
+                    vec![
+                        pos2(area.center().x - half_w, area.center().y - half_h),
+                        pos2(area.center().x + half_w, area.center().y),
+                        pos2(area.center().x - half_w, area.center().y + half_h),
+                    ],
+                    color,
+                    Stroke::NONE,
+                ));
+            }
+            Self::ThreeCircles => {
+                // Three large, overlapping lobes make one cloud/snowman-like silhouette, not three separate dots.
+                let radius = (area.width() * 0.46).min(area.height() * 0.23);
+                for offset in [-radius, 0.0, radius] {
+                    painter.circle_filled(
+                        pos2(area.center().x, area.center().y + offset),
+                        radius,
+                        color,
+                    );
+                }
+            }
+        }
+    }
+}
 
 /// What a header row is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,6 +240,8 @@ pub struct Column<'a> {
     /// Opt-in output activity lights; no independent refresh timer.
     pub activity: bool,
     pub activity_colors: bool,
+    /// The user's presentation choice; all styles share the same meter-driven activity value.
+    pub activity_style: ActivityStyle,
     /// This frame's meters (the channel strip's are instance 0), if the audio runs.
     pub meters: Option<&'a [ModuleMeter]>,
 }
@@ -250,10 +333,12 @@ pub fn show(
             // Channel-strip output, including live monitoring; no independent timer or DSP.
             let level = activity_intensity(peaks);
             let light = activity_rect(rect, m);
-            painter.rect_filled(light, m.u(0.06), c.background.to_color32());
+            col.activity_style
+                .paint(&painter, light, c.background.to_color32(), m);
             if level > 0.0 {
                 let flash = activity_color(col.activity_colors, ink);
-                painter.rect_filled(light, m.u(0.06), flash.gamma_multiply(level));
+                col.activity_style
+                    .paint(&painter, light, flash.gamma_multiply(level), m);
             }
         }
         // Reserve a separate gutter: controls retain their original width and touch targets.
@@ -565,12 +650,14 @@ fn sub_slider(
 mod tests;
 
 /// Extra Playlist column width, including spacing on both sides of the light.
-pub(crate) const ACTIVITY_W: f32 = 0.95;
+pub(crate) const ACTIVITY_W: f32 = 1.7;
 fn activity_rect(row: Rect, m: &Metrics) -> Rect {
-    let edge = m.u(0.55).min((row.height() - m.t() * 2.0).max(0.0));
+    let width = m.u(ACTIVITY_W - 0.2);
+    // Fill most of a track row vertically, while keeping a device-pixel safety inset at its edges.
+    let height = (row.height() * 0.84).min((row.height() - m.t() * 2.0).max(0.0));
     Rect::from_center_size(
         pos2(row.right() - m.u(ACTIVITY_W * 0.5), row.center().y),
-        vec2(edge, edge),
+        vec2(width, height),
     )
 }
 
@@ -583,24 +670,99 @@ mod playlist_visual_regressions {
     use super::*;
     use crate::metrics::Metrics;
     #[test]
-    fn layout_regression_square_activity_gutter_preserves_control_room() {
-        for scale in [75, 100, 150, 200] {
+    fn activity_gutter_preserves_controls_and_scales_with_playlist_row_height() {
+        for scale in [60, 80, 100] {
             let m = Metrics::from_pixels_per_point(1.0, scale);
             for width in [1.5, 13.5] {
-                for height in [0.45, 2.0, 4.0] {
+                for height in [0.45, 1.0, 2.0, 4.0] {
                     let row = Rect::from_min_size(
                         pos2(0.0, 0.0),
                         vec2(m.u(width + ACTIVITY_W), m.u(height)),
                     );
-                    let lamp = activity_rect(row, &m);
-                    assert!(row.contains_rect(lamp));
-                    assert!((lamp.width() - lamp.height()).abs() < 0.001);
-                    assert!(lamp.left() > row.right() - m.u(ACTIVITY_W));
+                    let area = activity_rect(row, &m);
+                    assert!(row.contains_rect(area));
+                    assert!((area.center().y - row.center().y).abs() < 0.001);
+                    assert!(area.left() > row.right() - m.u(ACTIVITY_W));
                     assert!((row.width() - m.u(ACTIVITY_W) - m.u(width)).abs() < 0.001);
+                    let available_height = (row.height() - m.t() * 2.0).max(0.0);
+                    let expected_height = (row.height() * 0.84).min(available_height);
+                    assert!((area.height() - expected_height).abs() < 0.001);
                 }
             }
         }
         assert_eq!(activity_color(false, Color32::RED), Color32::WHITE);
         assert_eq!(activity_color(true, Color32::RED), Color32::RED);
+    }
+
+    #[test]
+    fn all_activity_styles_are_large_bounded_and_recognizable_at_60_80_100_percent() {
+        for scale in [60, 80, 100] {
+            let m = Metrics::from_pixels_per_point(1.0, scale);
+            for height in [0.45, 1.0, 2.0, 4.0] {
+                let row = Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    vec2(m.u(1.5 + ACTIVITY_W), m.u(height)),
+                );
+                let area = activity_rect(row, &m);
+                for style in ActivityStyle::ALL {
+                    let ctx = eframe::egui::Context::default();
+                    let output = ctx.run(Default::default(), |ctx| {
+                        style.paint(
+                            &ctx.layer_painter(eframe::egui::LayerId::background()),
+                            area,
+                            Color32::WHITE,
+                            &m,
+                        );
+                    });
+                    let expected = if style == ActivityStyle::ThreeCircles {
+                        3
+                    } else {
+                        1
+                    };
+                    assert_eq!(
+                        output.shapes.len(),
+                        expected,
+                        "{style:?}, {scale}%, {height} U"
+                    );
+                    let mut bounds = Rect::NOTHING;
+                    let mut blob_circles = Vec::new();
+                    for clipped in output.shapes {
+                        let shape_bounds = match clipped.shape {
+                            Shape::Rect(shape) => shape.rect,
+                            Shape::Circle(shape) => {
+                                if style == ActivityStyle::ThreeCircles {
+                                    blob_circles.push((shape.center, shape.radius));
+                                }
+                                Rect::from_center_size(
+                                    shape.center,
+                                    vec2(shape.radius * 2.0, shape.radius * 2.0),
+                                )
+                            }
+                            Shape::Path(shape) => Rect::from_points(&shape.points),
+                            shape => panic!("unexpected activity shape: {shape:?}"),
+                        };
+                        assert!(
+                            area.expand(0.001).contains_rect(shape_bounds),
+                            "{style:?}, {scale}%, {height} U"
+                        );
+                        bounds = bounds.union(shape_bounds);
+                    }
+                    // At normal (one- and two-U) rows, each design occupies most of the row, not a tiny badge.
+                    if (1.0..=2.0).contains(&height) {
+                        assert!(
+                            bounds.height() >= row.height() * 0.62,
+                            "{style:?}, {scale}%, {height} U"
+                        );
+                    }
+                    if style == ActivityStyle::ThreeCircles {
+                        assert_eq!(blob_circles.len(), 3);
+                        blob_circles.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
+                        for pair in blob_circles.windows(2) {
+                            assert!(pair[0].0.distance(pair[1].0) < pair[0].1 + pair[1].1);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

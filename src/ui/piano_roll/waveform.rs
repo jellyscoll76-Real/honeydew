@@ -320,6 +320,7 @@ mod tests {
             pos: 0,
             key: 60,
             lyric: String::new(),
+            continuation: false,
             dynamics: 0.5,
             breathiness: 0.0,
             formant: 0.5,

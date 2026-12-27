@@ -2197,6 +2197,35 @@ fn sections_are_saved_apart_and_a_song_with_none_writes_as_before() {
 }
 
 #[test]
+fn audio_clip_fades_round_trip_and_invalid_hdfd_is_preserved_as_unknown() {
+    let mut song = Song::default();
+    song.add_channel(ChannelKind::AudioClip);
+    let clip = song.channels[1].lanes[0].add_clip(0, 4.0);
+    clip.file.fade_in = 0.2;
+    clip.file.fade_out = 0.35;
+    let bytes = crate::flm::write(&song).unwrap();
+    assert_eq!(bytes.windows(4).filter(|window| *window == b"HDFd").count(), 1);
+    let read = crate::flm::read(&bytes).unwrap();
+    let clip = &read.channels[1].lanes[0].clips[0];
+    assert!((clip.file.fade_in - 0.2).abs() < 1e-7);
+    assert!((clip.file.fade_out - 0.35).abs() < 1e-7);
+
+    let mut bad = Song::default();
+    bad.add_channel(ChannelKind::AudioClip);
+    bad.channels[1].lanes[0].add_clip(0, 4.0).file.unknown_chunks.push(
+        crate::song::RawChunk {
+            id: *b"HDFd",
+            payload: [99u16.to_le_bytes().as_slice(), &[0; 8]].concat(),
+        },
+    );
+    let read = crate::flm::read(&crate::flm::write(&bad).unwrap()).unwrap();
+    assert_eq!(
+        read.channels[1].lanes[0].clips[0].file.unknown_chunks,
+        bad.channels[1].lanes[0].clips[0].file.unknown_chunks
+    );
+}
+
+#[test]
 fn vocal_lyrics_and_pitch_curves_round_trip_in_a_clip_extension() {
     let mut song = Song::default();
     song.add_channel(ChannelKind::Synth(SynthKind::VocalSynth));
@@ -2213,6 +2242,7 @@ fn vocal_lyrics_and_pitch_curves_round_trip_in_a_clip_extension() {
         pos: 32,
         key: 60,
         lyric: "la".into(),
+        continuation: false,
         dynamics: 0.7,
         breathiness: 0.2,
         formant: 0.6,
@@ -2237,6 +2267,81 @@ fn vocal_lyrics_and_pitch_curves_round_trip_in_a_clip_extension() {
     assert_eq!(
         read.channels[1].lanes[0].clips[0].file.vocal_notes,
         song.channels[1].lanes[0].clips[0].file.vocal_notes
+    );
+    let at = bytes
+        .windows(4)
+        .position(|window| window == b"HDVo")
+        .expect("HDVo chunk")
+        + 8;
+    assert_eq!(&bytes[at..at + 2], &2u16.to_le_bytes());
+}
+
+#[test]
+fn vocal_continuation_uses_hdvo_v3_and_unknown_chunks_round_trip() {
+    let mut song = Song::default();
+    song.add_channel(ChannelKind::Synth(SynthKind::VocalSynth));
+    let clip = song.channels[1].lanes[0].add_clip(0, 4.0);
+    for pos in [0, 64] {
+        clip.events.push(Event::Note {
+            pos,
+            len_beats: 0.5,
+            key: 60,
+            velocity: Event::DEFAULT_VELOCITY,
+            pan: Event::DEFAULT_PAN,
+            slide: false,
+        });
+    }
+    clip.file.vocal_notes = vec![
+        crate::song::VocalNoteState {
+            pos: 0,
+            key: 60,
+            lyric: "か".into(),
+            continuation: false,
+            dynamics: 0.7,
+            breathiness: 0.2,
+            formant: 0.6,
+            pitch: vec![crate::song::VocalPitchPoint {
+                offset: 0.5,
+                cents: 42.0,
+            }],
+        },
+        crate::song::VocalNoteState {
+            pos: 64,
+            key: 60,
+            lyric: String::new(),
+            continuation: true,
+            dynamics: 0.5,
+            breathiness: 0.0,
+            formant: 0.5,
+            pitch: Vec::new(),
+        },
+    ];
+    clip.file.unknown_chunks.push(crate::song::RawChunk {
+        id: *b"FUTR",
+        payload: b"preserve unknown project data".to_vec(),
+    });
+    // An unsupported future HDVo version takes the normal unknown-chunk path.
+    clip.file.unknown_chunks.push(crate::song::RawChunk {
+        id: *b"HDVo",
+        payload: [99u16.to_le_bytes().as_slice(), &[0, 0]].concat(),
+    });
+
+    let bytes = crate::flm::write(&song).unwrap();
+    let at = bytes
+        .windows(4)
+        .position(|window| window == b"HDVo")
+        .expect("HDVo chunk")
+        + 8;
+    assert_eq!(&bytes[at..at + 2], &3u16.to_le_bytes());
+    let read = crate::flm::read(&bytes).unwrap();
+    let clip = &read.channels[1].lanes[0].clips[0];
+    assert_eq!(
+        clip.file.vocal_notes,
+        song.channels[1].lanes[0].clips[0].file.vocal_notes
+    );
+    assert_eq!(
+        clip.file.unknown_chunks,
+        song.channels[1].lanes[0].clips[0].file.unknown_chunks
     );
 }
 

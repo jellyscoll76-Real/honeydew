@@ -242,12 +242,21 @@ pub struct Settings {
     /// Playlist follow anchor in thousandths of the visible timeline width (5–95%).
     #[serde(rename = "playlistFollowPosition")]
     pub playlist_follow_position: u16,
+    /// Maximum number of Playlist bar lines shown in the visible timeline; display-only.
+    #[serde(rename = "playlistBarLineLimit")]
+    pub playlist_bar_line_limit: u16,
+    /// Always keep bar lines visible (sparsely when capped), or hide them when zoomed out beyond the limit.
+    #[serde(rename = "playlistBarLinesAlwaysVisible")]
+    pub playlist_bar_lines_always_visible: bool,
     /// Optional visual-only Playlist channel activity lights.
     #[serde(rename = "trackActivityIndicators")]
     pub track_activity_indicators: bool,
     /// Visual only: use each channel color rather than white for activity.
     #[serde(rename = "trackActivityColors")]
     pub track_activity_colors: bool,
+    /// Visual-only shape of Playlist activity lights; defaults to the existing square.
+    #[serde(rename = "trackActivityStyle")]
+    pub track_activity_style: crate::ui::mini_mixer::ActivityStyle,
     /// `Show hidden tracks` (our own key): the playlist shows the tracks `Hide track` hid, dimmed. Off by default.
     #[serde(rename = "showHiddenTracks")]
     pub show_hidden_tracks: bool,
@@ -450,8 +459,11 @@ impl Default for Settings {
             range_labels: true,
             continuous_scroll: false,
             playlist_follow_position: 250,
+            playlist_bar_line_limit: 24,
+            playlist_bar_lines_always_visible: true,
             track_activity_indicators: false,
             track_activity_colors: false,
+            track_activity_style: crate::ui::mini_mixer::ActivityStyle::DefaultSquare,
             show_hidden_tracks: false,
             hardware_meters: true,
             lock_pads: true,
@@ -533,6 +545,7 @@ impl Settings {
         });
         let mut s: Self = serde_json::from_value(Value::Object(fields)).unwrap_or_default();
         s.playlist_follow_position = s.playlist_follow_position.clamp(50, 950);
+        s.playlist_bar_line_limit = s.playlist_bar_line_limit.clamp(1, 256);
         s.vocal_waveform_offset_y = s.vocal_waveform_offset_y.min(40);
         let d = Self::default();
         if s.theme as usize >= builtin_themes().len() {
@@ -912,6 +925,8 @@ mod tests {
             range_labels: !d.range_labels,
             continuous_scroll: !d.continuous_scroll,
             playlist_follow_position: 675,
+            playlist_bar_line_limit: 32,
+            playlist_bar_lines_always_visible: false,
             track_activity_indicators: !d.track_activity_indicators,
             track_activity_colors: true,
             show_hidden_tracks: !d.show_hidden_tracks,
@@ -1044,6 +1059,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn playlist_bar_line_preferences_persist_and_clamp_without_touching_snap_settings() {
+        let mut mem = Mem::default();
+        let settings = Settings {
+            playlist_bar_line_limit: 23,
+            playlist_bar_lines_always_visible: false,
+            grid_size: GridSize::Note(8, true),
+            ..Settings::default()
+        };
+        settings.save(&mut mem);
+        let loaded = Settings::load(&mem);
+        assert_eq!(loaded.playlist_bar_line_limit, 23);
+        assert!(!loaded.playlist_bar_lines_always_visible);
+        assert_eq!(loaded.grid_size, settings.grid_size);
+        assert_eq!(Settings::load(&stored("{}")).playlist_bar_line_limit, 24);
+        assert_eq!(
+            Settings::load(&stored(r#"{"playlistBarLineLimit":0}"#)).playlist_bar_line_limit,
+            1
+        );
+        assert_eq!(
+            Settings::load(&stored(r#"{"playlistBarLineLimit":900}"#)).playlist_bar_line_limit,
+            256
+        );
     }
 
     #[test]
@@ -1327,6 +1367,7 @@ mod tests {
                 "theme",
                 "trackActivityColors",
                 "trackActivityIndicators",
+                "trackActivityStyle",
                 "uiscalefactor",
                 "vocalSynth.browserVisible",
                 "vocalSynth.desktopWorkspace",
@@ -1664,14 +1705,23 @@ mod tests {
 #[cfg(test)]
 mod playlist_activity_settings_regressions {
     use super::*;
+    use crate::ui::mini_mixer::ActivityStyle;
+
     #[test]
-    fn layout_regression_activity_colors_default_white_and_persist_independently() {
+    fn activity_design_defaults_to_square_and_all_styles_persist_independently() {
         let mut s: Settings = serde_json::from_str("{}").unwrap();
         assert!(!s.track_activity_colors);
+        assert_eq!(s.track_activity_style, ActivityStyle::DefaultSquare);
         s.track_activity_colors = true;
-        let loaded: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
-        assert!(loaded.track_activity_colors);
-        assert!(!loaded.track_activity_indicators);
+        for style in ActivityStyle::ALL {
+            s.track_activity_style = style;
+            let json = serde_json::to_string(&s).unwrap();
+            assert!(json.contains("trackActivityStyle"));
+            let loaded: Settings = serde_json::from_str(&json).unwrap();
+            assert!(loaded.track_activity_colors);
+            assert!(!loaded.track_activity_indicators);
+            assert_eq!(loaded.track_activity_style, style);
+        }
     }
 }
 

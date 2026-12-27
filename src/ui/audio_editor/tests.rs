@@ -481,6 +481,22 @@ fn a_region_ops_envelope_part_follows_automation_s_rows() {
 }
 
 #[test]
+fn fade_slider_action_is_clip_local_bounded_and_idempotent() {
+    let mut s = song();
+    let fade = |fade_in, fade_out| Action::Fades {
+        fade_in,
+        fade_out,
+        final_edit: true,
+    };
+    assert!(apply(&mut s, AT, &fade(0.3, 0.4)));
+    assert_eq!((clip(&s).file.fade_in, clip(&s).file.fade_out), (0.3, 0.4));
+    assert!(!apply(&mut s, AT, &fade(0.3, 0.4)));
+    assert!(apply(&mut s, AT, &fade(1.0, f32::NAN)));
+    assert_eq!((clip(&s).file.fade_in, clip(&s).file.fade_out), (0.5, 0.0));
+    assert!(points::points(clip(&s), VOL).is_empty(), "fades do not overwrite VOL automation");
+}
+
+#[test]
 fn a_stretch_sets_the_ratio_and_the_clip_resyncs_by_the_loop_rule() {
     // A 4-beat clip: L = 3 makes @28 = 3 beats, and the loop stays 4 (never below 4 or b, @8).
     // A slot not stretched yet: the length turns SYNC on.

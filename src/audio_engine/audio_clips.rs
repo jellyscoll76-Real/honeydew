@@ -29,6 +29,9 @@ struct Span {
     /// The clip's start and end (start + visible length), as frames.
     start: u64,
     end: u64,
+    /// The visible span's fade-in end and fade-out start, in frames; equal to start/end when that fade is off.
+    fade_in_end: u64,
+    fade_out_start: u64,
     /// Its start, loop length and content offset (`CLHd`@16), in beats.
     start_beat: f64,
     loop_beats: f64,
@@ -38,6 +41,20 @@ struct Span {
     /// Its slot's `STR1` mode is on (SYNC): the sample is stretched for the build's tempo.
     sync: bool,
     base: [f32; 3],
+}
+
+/// The linear fade gain for an output frame inside `span`. Outside the edit's fade regions it is exactly unity, so
+/// the existing clip-end fast release still owns the voice tail.
+fn clip_fade_gain(frame: u64, span: &Span) -> f32 {
+    let mut gain = 1.0f32;
+    if span.fade_in_end > span.start && frame < span.fade_in_end {
+        gain *= frame.saturating_sub(span.start) as f32
+            / (span.fade_in_end - span.start) as f32;
+    }
+    if span.fade_out_start < span.end && frame >= span.fade_out_start && frame < span.end {
+        gain *= (span.end - frame) as f32 / (span.end - span.fade_out_start) as f32;
+    }
+    gain.clamp(0.0, 1.0)
 }
 
 impl Clips {
@@ -59,7 +76,27 @@ impl Clips {
         }
         for (pad, span) in self.spans.iter().enumerate() {
             let rate = if span.sync { speed } else { 1.0 };
-            (self.sampler).process_at(pad, &mut buffer.left, &mut buffer.right, rate);
+            #[cfg(debug_assertions)]
+            let active_voices = self.sampler.active_voices(pad);
+            #[cfg(debug_assertions)]
+            let process_started = std::time::Instant::now();
+            if span.fade_in_end > span.start || span.fade_out_start < span.end {
+                self.sampler.process_at_with_gain(
+                    pad,
+                    &mut buffer.left,
+                    &mut buffer.right,
+                    rate,
+                    |offset| clip_fade_gain(frame.saturating_add(offset as u64), span),
+                );
+            } else {
+                self.sampler
+                    .process_at(pad, &mut buffer.left, &mut buffer.right, rate);
+            }
+            #[cfg(debug_assertions)]
+            crate::ui::playlist_diagnostics::audio_clip_process(
+                process_started.elapsed(),
+                active_voices,
+            );
         }
     }
 
@@ -119,7 +156,12 @@ impl Clips {
     /// over at the song's new tempo).
     pub fn retime(&mut self, at: impl Fn(u64) -> u64) {
         for span in &mut self.spans {
-            (span.start, span.end) = (at(span.start), at(span.end));
+            (span.start, span.end, span.fade_in_end, span.fade_out_start) = (
+                at(span.start),
+                at(span.end),
+                at(span.fade_in_end),
+                at(span.fade_out_start),
+            );
         }
     }
 
@@ -244,9 +286,24 @@ pub(super) fn build(
                 })
                 .collect();
         }
+        let (start, end) = (
+            beat_frame(start_beat, sample_rate, tempo_bpm)?,
+            beat_frame(end_beat, sample_rate, tempo_bpm)?,
+        );
+        let duration = end.saturating_sub(start);
+        let fade_fraction = |value: f32| {
+            if value.is_finite() {
+                f64::from(value.clamp(0.0, 0.5))
+            } else {
+                0.0
+            }
+        };
+        let fade_frames = |fraction: f64| (duration as f64 * fraction).round() as u64;
         spans.push(Span {
-            start: beat_frame(start_beat, sample_rate, tempo_bpm)?,
-            end: beat_frame(end_beat, sample_rate, tempo_bpm)?,
+            start,
+            end,
+            fade_in_end: start.saturating_add(fade_frames(fade_fraction(clip.file.fade_in))),
+            fade_out_start: end.saturating_sub(fade_frames(fade_fraction(clip.file.fade_out))),
             start_beat,
             loop_beats: clip.loop_len_beats,
             offset: clip.offset_beats,
@@ -740,5 +797,39 @@ mod clip_envelope_audio_tests {
             difference < 2e-5,
             "roundtrip max PCM difference {difference}"
         );
+    }
+
+    #[test]
+    fn clip_fades_multiply_the_real_audio_linearly_at_both_visible_edges() {
+        let (plain_song, cache) = fixture();
+        let mut faded_song = plain_song.clone();
+        let clip = &mut faded_song.channels[1].lanes[0].clips[0];
+        clip.file.fade_in = 0.5;
+        clip.file.fade_out = 0.5;
+        let mut plain = engine(&plain_song, &cache);
+        let mut faded = engine(&faded_song, &cache);
+
+        let reference = render(&mut plain, 1000);
+        let output = render(&mut faded, 1000);
+        for (frame, (a, b)) in reference.chunks_exact(2).zip(output.chunks_exact(2)).enumerate() {
+            let gain = frame as f32 / 44_100.0;
+            assert!((b[0] - a[0] * gain).abs() < 1e-6, "fade in left {frame}");
+            assert!((b[1] - a[1] * gain).abs() < 1e-6, "fade in right {frame}");
+        }
+
+        // Four beats at 120 BPM occupy 88,200 frames; each half-length fade meets at frame 44,100.
+        render(&mut plain, 43_100);
+        render(&mut faded, 43_100);
+        let reference = render(&mut plain, 1000);
+        let output = render(&mut faded, 1000);
+        for (offset, (a, b)) in reference
+            .chunks_exact(2)
+            .zip(output.chunks_exact(2))
+            .enumerate()
+        {
+            let gain = (44_100 - offset) as f32 / 44_100.0;
+            assert!((b[0] - a[0] * gain).abs() < 1e-6, "fade out left {offset}");
+            assert!((b[1] - a[1] * gain).abs() < 1e-6, "fade out right {offset}");
+        }
     }
 }

@@ -21,7 +21,7 @@ const OVERVIEW: [(u16, &str, &str, usize, bool, Role); 39] = [
     (20, "Leveller", "Leveller", 3, false, Role::Effect),
     (24, "Tuner", "Tuner", 1, false, Role::Effect),
     (25, "Pitcher", "Pitcher", 23, false, Role::Effect),
-    (26, "Analyzer", "Analyzer", 1, false, Role::Effect),
+    (26, "Analyzer", "Advanced Analyzer", 1, false, Role::Effect),
     (27, "Gate", "Gate", 9, false, Role::Effect),
     (28, "Limiter", "Limiter", 5, false, Role::Effect),
     (29, "Autoduck", "Autoduck", 8, false, Role::Effect),

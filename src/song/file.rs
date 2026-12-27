@@ -469,6 +469,9 @@ pub struct VocalNoteState {
     pub pos: u32,
     pub key: u8,
     pub lyric: String,
+    /// This note continues the preceding lyric instead of starting another syllable.
+    /// Added by `HDVo` v3; older records and ordinary lyric notes default to false.
+    pub continuation: bool,
     /// Per-note vocal expression, normalized to 0..=1.
     pub dynamics: f32,
     pub breathiness: f32,
@@ -504,6 +507,10 @@ pub struct ClipFileState {
     pub shapes: Vec<(u32, banaforge_audio::automation::Shape)>,
     /// HDPn: independent clip PAN segment shapes; old readers safely ignore this extension.
     pub pan_shapes: Vec<(u32, banaforge_audio::automation::Shape)>,
+    /// HDFd (BanaForge's own): linear audio-clip fade-in and fade-out, each as a fraction of visible clip length
+    /// clamped to 0..=0.5 so the two fades cannot overlap. Older readers safely ignore this extension.
+    pub fade_in: f32,
+    pub fade_out: f32,
     /// `HDVo` (BanaForge's own): vocal-synth per-note lyrics and pitch-curve points, keyed by note start and MIDI key.
     pub vocal_notes: Vec<VocalNoteState>,
 }
@@ -519,6 +526,8 @@ impl Default for ClipFileState {
             raw_events: Raw::default(),
             shapes: Vec::new(),
             pan_shapes: Vec::new(),
+            fade_in: 0.0,
+            fade_out: 0.0,
             vocal_notes: Vec::new(),
         }
     }

@@ -130,6 +130,7 @@ mod compose;
 mod generate;
 mod humanize;
 pub(crate) mod notes;
+mod vocal_data;
 mod waveform;
 use appearance::NoteStyle;
 
@@ -454,6 +455,7 @@ enum GuessItem {
 enum MoreOp {
     Appearance,
     Legato,
+    Join,
     SnapToScale,
     GuessScale,
     Humanize,
@@ -489,6 +491,7 @@ fn vocal_note_mut(
         pos,
         key,
         lyric: String::new(),
+        continuation: false,
         dynamics: 0.5,
         breathiness: 0.0,
         formant: 0.5,
@@ -551,27 +554,14 @@ fn follow_vocal_anchors(
     after: &[Event],
     after_selected: &[bool],
 ) {
-    let anchors = |events: &[Event], selected: &[bool]| -> Vec<(u32, u8)> {
-        events
-            .iter()
-            .zip(selected)
-            .filter(|(_, on)| **on)
-            .filter_map(|(event, _)| note(event).map(|(pos, _, key)| (pos as u32, key)))
-            .collect()
-    };
-    let before = anchors(&clip.events, before_selected);
-    let after = anchors(after, after_selected);
-    if before.len() != after.len() {
-        return;
-    }
-    for state in &mut clip.file.vocal_notes {
-        if let Some(index) = before
-            .iter()
-            .position(|anchor| *anchor == (state.pos, state.key))
-        {
-            (state.pos, state.key) = after[index];
-        }
-    }
+    let before = clip.events.clone();
+    vocal_data::follow_selected(
+        clip,
+        &before,
+        before_selected,
+        after,
+        after_selected,
+    );
 }
 
 fn drag_vocal_point(
@@ -1133,6 +1123,8 @@ impl PianoRoll {
         song: &mut Song,
         opts: &RollOptions,
     ) -> Vec<PianoRollAction> {
+        #[cfg(debug_assertions)]
+        let diagnostic_started = std::time::Instant::now();
         let m = cx.m;
         let u = m.u(1.0);
         let bpb = song.time_sig.bar_beats();
@@ -1619,6 +1611,8 @@ impl PianoRoll {
         self.seen_vocal_notes = self
             .clip(song)
             .map_or_else(Vec::new, |clip| clip.file.vocal_notes.clone());
+        #[cfg(debug_assertions)]
+        crate::ui::playlist_diagnostics::piano_roll_work(diagnostic_started.elapsed());
         actions
     }
 
@@ -2067,6 +2061,7 @@ impl PianoRoll {
                     && let Some(clip) = self.clip_mut(song)
                 {
                     clip.events = events;
+                    vocal_data::prune(clip);
                     clip.fit_loop(sig.bar_beats());
                     self.selected = sel;
                     edited(actions, false);
@@ -2365,7 +2360,8 @@ impl PianoRoll {
                     .map(|(e, _)| *e);
                 let chosen: Vec<Event> = chosen.collect();
                 if key != EditKey::Delete && key != EditKey::SelectAll && !chosen.is_empty() {
-                    set_note_clipboard(ctx, chosen);
+                    let vocal = vocal_data::selected_states(clip, sel);
+                    set_note_clipboard_with_vocal(ctx, chosen, vocal);
                 }
                 match key {
                     EditKey::SelectAll => {
@@ -2374,6 +2370,7 @@ impl PianoRoll {
                         }
                     }
                     EditKey::Cut | EditKey::Delete if remove_selected(&mut clip.events, sel) => {
+                        vocal_data::prune(clip);
                         clip.fit_loop(sig.bar_beats());
                         edited(actions, true);
                     }
@@ -2443,6 +2440,7 @@ impl PianoRoll {
         actions: &mut Vec<PianoRollAction>,
     ) {
         let notes = note_clipboard(ctx);
+        let vocal_notes = vocal_note_clipboard(ctx);
         let first =
             (notes.iter().filter_map(note)).min_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
         let Some((t0, _, k0)) = first else {
@@ -2459,7 +2457,21 @@ impl PianoRoll {
         let dk = i32::from(key) - i32::from(k0);
         let mut events = shift_notes(&clip.events, &which, snap_round(tick, snap) - t0, dk);
         sort(&mut events, &mut which);
+        let destination = events
+            .iter()
+            .zip(&which)
+            .filter(|(_, selected)| **selected)
+            .filter_map(|(event, _)| note(event))
+            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
         clip.events = events;
+        if let Some((dest_tick, _, dest_key)) = destination {
+            vocal_data::copy_offset(
+                clip,
+                &vocal_notes,
+                (dest_tick - t0).round() as i64,
+                i16::from(dest_key) - i16::from(k0),
+            );
+        }
         clip.fit_loop(bpb);
         let events = clip.events.clone();
         (self.selected, self.quiet) = (which, false);
@@ -2862,14 +2874,28 @@ impl PianoRoll {
                     .filter(|(e, s)| **s && note(e).is_some())
                     .map(|(e, _)| *e)
                     .collect();
-                set_note_clipboard(ui.ctx(), copied);
-                duplicate_selected(&mut clip.events, sel, grid_ticks);
+                let vocal = vocal_data::selected_states(clip, sel);
+                set_note_clipboard_with_vocal(ui.ctx(), copied, vocal);
+                let lineage = duplicate_selected(&mut clip.events, sel, grid_ticks);
+                vocal_data::copy_lineage(clip, &lineage);
             }
             "Delete" => {
                 remove_selected(&mut clip.events, sel);
+                vocal_data::prune(clip);
             }
             "Snap" => {
-                quantize_selected(&mut clip.events, sel, grid_ticks);
+                let selected = sel.clone();
+                if quantize_selected(&mut clip.events, sel, grid_ticks) {
+                    let after = clip.events.clone();
+                    let after_selected = sel.clone();
+                    vocal_data::follow_selected(
+                        clip,
+                        &before,
+                        &selected,
+                        &after,
+                        &after_selected,
+                    );
+                }
             }
             _ => self.menu = Some(Menu::More(center)),
         }
@@ -3038,10 +3064,14 @@ impl PianoRoll {
         };
         let before = clip.clone();
         if op == RegionOp::SnapToScale {
-            snap_to_scale(&mut clip.events, &range.flags(&before.events), root, mask);
+            let selected = range.flags(&before.events);
+            snap_to_scale(&mut clip.events, &selected, root, mask);
+            let after = clip.events.clone();
+            vocal_data::follow_selected(clip, &before.events, &selected, &after, &selected);
         } else {
             let p = playhead.map_or(0, |p| p as u32);
             region::edit_clip(clip, op, range, p, bpb);
+            vocal_data::prune(clip);
         }
         let changed = *clip != before;
         if changed {
@@ -3106,17 +3136,35 @@ impl PianoRoll {
         let sel = &mut self.selected;
         match op {
             MoreOp::Legato => legato_selected(&mut clip.events, sel, BEAT * f64::from(bpb)),
-            MoreOp::DoubleUp => double_selected(&mut clip.events, sel, 12),
-            MoreOp::DoubleDown => double_selected(&mut clip.events, sel, -12),
+            MoreOp::Join => {
+                if let Some(lineage) = join_selected(&mut clip.events, sel) {
+                    vocal_data::join_lineage(clip, &lineage);
+                }
+            }
+            MoreOp::DoubleUp => {
+                let lineage = double_selected(&mut clip.events, sel, 12);
+                vocal_data::copy_lineage(clip, &lineage);
+            }
+            MoreOp::DoubleDown => {
+                let lineage = double_selected(&mut clip.events, sel, -12);
+                vocal_data::copy_lineage(clip, &lineage);
+            }
             MoreOp::Length(ticks) => set_length_selected(&mut clip.events, sel, f64::from(ticks)),
-            MoreOp::Slice(by) => slice_selected(&mut clip.events, sel, by),
+            MoreOp::Slice(by) => {
+                let lineage = slice_selected(&mut clip.events, sel, by);
+                vocal_data::slice_lineage(clip, &lineage);
+            }
             MoreOp::SelectAll => {
                 for (s, e) in sel.iter_mut().zip(&clip.events) {
                     *s = note(e).is_some();
                 }
                 self.row.select_all();
             }
-            MoreOp::SnapToScale => snap_to_scale(&mut clip.events, &which, root, mask),
+            MoreOp::SnapToScale => {
+                snap_to_scale(&mut clip.events, &which, root, mask);
+                let after = clip.events.clone();
+                vocal_data::follow_selected(clip, &before, &which, &after, &which);
+            }
             MoreOp::Transpose(dk) => {
                 let next = shift_notes(&clip.events, &which, 0.0, dk);
                 follow_vocal_anchors(clip, &which, &next, &which);
@@ -3165,7 +3213,14 @@ impl PianoRoll {
             return;
         };
         let before = clip.events.clone();
+        let moving = if panel.settings().all {
+            before.iter().map(|event| note(event).is_some()).collect::<Vec<_>>()
+        } else {
+            self.selected.clone()
+        };
         clip.events = panel.preview(&clip.events, &self.selected);
+        let after = clip.events.clone();
+        vocal_data::follow_selected(clip, &before, &moving, &after, &moving);
         self.selected.fill(false);
         sort(&mut clip.events, &mut self.selected);
         if clip.events != before {
@@ -3418,8 +3473,25 @@ pub(crate) fn note_clipboard(ctx: &egui::Context) -> Vec<Event> {
         .unwrap_or_default()
 }
 
+#[cfg(test)]
 fn set_note_clipboard(ctx: &egui::Context, notes: Vec<Event>) {
-    ctx.data_mut(|d| d.insert_temp(Id::new("note_clipboard"), notes));
+    set_note_clipboard_with_vocal(ctx, notes, Vec::new());
+}
+
+fn set_note_clipboard_with_vocal(
+    ctx: &egui::Context,
+    notes: Vec<Event>,
+    vocal: Vec<crate::song::VocalNoteState>,
+) {
+    ctx.data_mut(|data| {
+        data.insert_temp(Id::new("note_clipboard"), notes);
+        data.insert_temp(Id::new("vocal_note_clipboard"), vocal);
+    });
+}
+
+fn vocal_note_clipboard(ctx: &egui::Context) -> Vec<crate::song::VocalNoteState> {
+    ctx.data(|data| data.get_temp(Id::new("vocal_note_clipboard")))
+        .unwrap_or_default()
 }
 
 /// Only event `i` of `n` selected.
@@ -3479,6 +3551,7 @@ fn more_items() -> Vec<PopupItem<MoreOp>> {
         (Length(128), "Set length 1/4", true),
         (Length(256), "Set length 1/2", true),
         (Length(512), "Set length 1/1", true),
+        (Join, "Join contiguous", true),
         (SliceBy, "Slice...", true),
         (TransposeBy, "Transpose by...", true),
         (SelectAll, "Select All", true),

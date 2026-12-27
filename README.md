@@ -187,6 +187,8 @@ Commit the updated `sounds/honeydew-sounds.zip.*` parts and `sounds/release.txt`
 
 ### Web
 
+Project sharing on the web creates an unlisted Supabase-backed link to a ZIP copy of the open song; anyone with the link can open it until it expires or is revoked. Configure a Supabase project and the public web settings as described in [the project-sharing setup guide](docs/project-sharing.md). Sharing remains disabled on deployments without that configuration. This is link-based project transfer, not cloud sync or live co-editing.
+
 For development:
 
 ```sh
@@ -215,7 +217,7 @@ tools/web-dist.sh --zip    # also write target/banaforge-web-<version>.zip
 
 The Android version plays, saves and exports songs into its BanaForge folder, which also shows in the Files app, so you can copy songs, renders and samples in and out there. SONGS → Import opens a song, archive, MIDI or FLP file from anywhere the system picker reaches, like Downloads or an SD card, and Import folder copies a whole sound folder in. Recording asks for the microphone the first time. A wired or USB headset's mic is used while it's plugged in, and Settings → Audio input picks another one, like a USB audio interface. You hear yourself (input monitoring) only in headphones, never through the phone's speaker. A call or leaving the app stops a recording and keeps what was recorded. MIDI devices aren't supported yet, and uninstalling the app deletes the BanaForge folder with your songs.
 
-You need Java 21, Android SDK platform 36, Build Tools 36.0.0, NDK 28.0.13004108, Python 3 and `unzip`. Set `ANDROID_HOME` to your SDK, then:
+You need JDK 17, Android SDK platform 36, Build Tools 36.0.0, NDK 28.0.13004108, Python 3 and `unzip`. Set `ANDROID_HOME` to your SDK, then:
 
 ```sh
 rustup target add aarch64-linux-android armv7-linux-androideabi
@@ -224,6 +226,8 @@ tools/android-dist.sh
 ```
 
 This writes `target/banaforge-android-<version>-arm-debug.apk`, one APK for 64-bit and 32-bit ARM. Add `--base` for the APK without sounds (`-arm-base-debug.apk`), which downloads them. The debug app is called BanaForge Debug and installs alongside the release app. Its signing key is kept in `android/debug.keystore`; keep that file so debug builds can update each other.
+
+**Updating CI Debug APKs in place:** the Android workflow refuses to build a Debug APK with a one-off key. Add the existing Debug keystore to the repository's GitHub Actions secrets as `ANDROID_DEBUG_KEYSTORE_BASE64`, `ANDROID_DEBUG_KEYSTORE_PASSWORD`, `ANDROID_DEBUG_KEY_ALIAS` and `ANDROID_DEBUG_KEY_PASSWORD`. The workflow writes it only to the disposable runner, uses it to sign the Debug APK, then deletes the temporary copies. Keep this key separate from any release keystore; never commit either keystore or its passwords.
 
 **Release signing:** use the same key for every release, or Android won't install updates over the old version. Back up the keystore and passwords outside the repository.
 

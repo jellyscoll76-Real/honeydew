@@ -9,7 +9,7 @@ The BanaForge banana artwork was supplied by the app owner. Its original author 
 - `oboe` / `oboe-sys` 0.6.1, <https://github.com/katyo/oboe-rs>, copyright K. and contributors.
 - Google Oboe (included by `oboe-sys`), <https://github.com/google/oboe>, copyright Google LLC and contributors.
 - Apache-2.0; the complete Apache License 2.0 is reproduced in the rusty_mp3 section below.
-- Unmodified dependencies; Android output uses AAudio where Oboe recommends it for Native, and explicitly OpenSL ES for Fast/Safe/Ultra Safe. No proprietary audio engine code.
+- Unmodified dependencies; Android output uses Oboe's automatic AAudio selection with OpenSL ES fallback in all four buffer profiles. No proprietary audio engine code.
 
 ## WebTAU `oto.ini` parser logic
 

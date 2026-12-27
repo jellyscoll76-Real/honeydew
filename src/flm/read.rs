@@ -1150,6 +1150,16 @@ impl Reader {
                     self.charge(2 * child.payload.len(), &child.path)?;
                     clip.file.pan_shapes = shapes(child.payload);
                 }
+                b"HDFd" if kind == LaneKind::Audio => {
+                    self.charge(child.payload.len(), &child.path)?;
+                    match audio_fades(child.payload) {
+                        Some((fade_in, fade_out)) => {
+                            clip.file.fade_in = fade_in;
+                            clip.file.fade_out = fade_out;
+                        }
+                        None => self.unknown(&child, &mut clip.file.unknown_chunks)?,
+                    }
+                }
                 b"HDVo" => {
                     self.charge(2 * child.payload.len(), &child.path)?;
                     match vocal_notes(child.payload) {
@@ -1171,11 +1181,12 @@ impl Reader {
 }
 
 /// An `HDVo` (`flm::write`): version 1 has lyrics and pitch points; version 2 adds normalized dynamics, breathiness,
-/// and formant per note. Invalid or oversized records are kept as an unknown chunk by the caller.
+/// and formant per note; version 3 adds a continuation flag after each note key. Invalid or oversized records are kept
+/// as an unknown chunk by the caller.
 fn vocal_notes(payload: &[u8]) -> Option<Vec<VocalNoteState>> {
     let mut reader = Cursor::new(payload, "HDVo");
     let version = reader.u16().ok()?;
-    if !matches!(version, 1 | 2) {
+    if !matches!(version, 1 | 2 | 3) {
         return None;
     }
     let count = usize::from(reader.u16().ok()?);
@@ -1189,6 +1200,15 @@ fn vocal_notes(payload: &[u8]) -> Option<Vec<VocalNoteState>> {
         if key > 127 {
             return None;
         }
+        let continuation = if version >= 3 {
+            match reader.u8().ok()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            }
+        } else {
+            false
+        };
         let lyric = text(reader.vstr16().ok()?);
         let (dynamics, breathiness, formant) = if version >= 2 {
             (reader.f32().ok()?, reader.f32().ok()?, reader.f32().ok()?)
@@ -1228,6 +1248,7 @@ fn vocal_notes(payload: &[u8]) -> Option<Vec<VocalNoteState>> {
             pos,
             key,
             lyric,
+            continuation,
             dynamics: safe(dynamics, 0.5),
             breathiness: safe(breathiness, 0.0),
             formant: safe(formant, 0.5),
@@ -1235,6 +1256,17 @@ fn vocal_notes(payload: &[u8]) -> Option<Vec<VocalNoteState>> {
         });
     }
     (reader.remaining() == 0).then_some(notes)
+}
+
+/// An `HDFd`: version 1 and two finite fade fractions. Invalid data is kept as an unknown chunk.
+fn audio_fades(payload: &[u8]) -> Option<(f32, f32)> {
+    if payload.len() != 10 || u16::from_le_bytes(payload[..2].try_into().ok()?) != 1 {
+        return None;
+    }
+    let fade_in = f32::from_le_bytes(payload[2..6].try_into().ok()?);
+    let fade_out = f32::from_le_bytes(payload[6..10].try_into().ok()?);
+    (fade_in.is_finite() && fade_out.is_finite())
+        .then_some((fade_in.clamp(0.0, 0.5), fade_out.clamp(0.0, 0.5)))
 }
 
 /// An `HDSh` (`flm::write`): 6-byte records of u32 tick, u8 shape, u8 tension. An unknown shape is skipped, a tension
@@ -1615,5 +1647,38 @@ fn settle_routing(channels: &mut [Channel], last_send_bus: &mut i32) {
         .collect();
     for channel in channels.iter_mut() {
         channel.output_bus = crate::song::output_bus(&channel.file.sends, &buses);
+    }
+}
+
+#[cfg(test)]
+mod vocal_note_version_tests {
+    use super::vocal_notes;
+
+    #[test]
+    fn legacy_hdvo_v1_defaults_expression_and_continuation() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u16.to_le_bytes()); // version
+        payload.extend_from_slice(&1u16.to_le_bytes()); // note count
+        payload.extend_from_slice(&24u32.to_le_bytes());
+        payload.push(60);
+        payload.extend_from_slice(&2u16.to_le_bytes());
+        payload.extend_from_slice(b"la");
+        payload.extend_from_slice(&1u16.to_le_bytes()); // one pitch point
+        payload.extend_from_slice(&0.5f32.to_le_bytes());
+        payload.extend_from_slice(&30.0f32.to_le_bytes());
+
+        let notes = vocal_notes(&payload).expect("legacy HDVo v1 should decode");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(
+            (notes[0].pos, notes[0].key, notes[0].lyric.as_str()),
+            (24, 60, "la")
+        );
+        assert!(!notes[0].continuation);
+        assert_eq!(
+            (notes[0].dynamics, notes[0].breathiness, notes[0].formant),
+            (0.5, 0.0, 0.5)
+        );
+        assert_eq!(notes[0].pitch.len(), 1);
+        assert_eq!((notes[0].pitch[0].offset, notes[0].pitch[0].cents), (0.5, 30.0));
     }
 }

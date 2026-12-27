@@ -36,6 +36,8 @@ pub(crate) enum Enc {
     Bit,
     /// `u32` item index, of n.
     Index(usize),
+    /// Analyzer page index: new blobs use a `u32`; legacy 0…5 pages were normalized `f32` values.
+    AnalyzerTab,
     /// `u8` semitones 1…12; the setting is k/12.
     Semitones,
 }
@@ -95,6 +97,16 @@ impl Field {
             Trunc(n) => ((float()? * (n - 1) as f32) as usize).min(n - 1) as f32,
             Bit => f32::from(*raw.first()? != 0),
             Index(n) => (u32::from_le_bytes(word()?) as usize).min(n - 1) as f32,
+            AnalyzerTab => {
+                let word = u32::from_le_bytes(word()?);
+                if word <= 11 {
+                    word as f32
+                } else {
+                    let legacy = f32::from_bits(word);
+                    let legacy = if legacy.is_nan() { 0.0 } else { legacy.clamp(0.0, 1.0) };
+                    (legacy * 5.0).round().clamp(0.0, 5.0)
+                }
+            }
             Semitones => f32::from((*raw.first()?).clamp(1, 12)) / 12.0,
         })
     }
@@ -108,6 +120,7 @@ impl Field {
             Items(n) | Trunc(n) => menu_value(item, n).to_le_bytes().to_vec(),
             Bit => vec![u8::from(item != 0)],
             Index(n) => (item.min(n - 1) as u32).to_le_bytes().to_vec(),
+            AnalyzerTab => (item.min(11) as u32).to_le_bytes().to_vec(),
             Semitones => vec![(v * 12.0).round().clamp(1.0, 12.0) as u8],
         };
         if let Some(out) = out.get_mut(self.at..self.at + bytes.len()) {
@@ -232,7 +245,7 @@ pub(crate) const MULTIBAND_SOLO_BAND: u32 = 38;
 /// tab strip #19: its value is the page, which the panel keeps in [`PanelState::tab`](super::PanelState), not in
 /// the settings, so the wiring copies it between the map's #19 and `tab` (a map without it keeps the saved page).
 pub(crate) const ANALYZER: &[Field] = &[
-    f("tab strip", 0, 19, Items(6), 0.0),
+    f("tab strip", 0, 19, AnalyzerTab, 0.0),
     f("Channel", 4, 14, Items(3), 2.0),
     f("Reactivity", 8, 15, Items(3), 1.0),
     f("DC Block", 12, 16, Items(2), 1.0),
@@ -691,6 +704,7 @@ mod tests {
             Norm => 0.8,
             Items(n) | Trunc(n) | Index(n) => (n - 1) as f32,
             Bit => 1.0 - field.default,
+            AnalyzerTab => 11.0,
             Semitones => 7.0 / 12.0,
         }
     }
@@ -742,6 +756,24 @@ mod tests {
             [chunk(b"PATH", &[1, 0, 0, 0, b'x']), sens].concat()
         });
         cstm_from_settings(type_id, settings, start.as_deref()).unwrap()
+    }
+
+    #[test]
+    fn analyzer_extended_pages_preserve_legacy_tab_values() {
+        for page in 0..=5 {
+            let mut legacy = ANALYZER_NEW.to_vec();
+            legacy[..4].copy_from_slice(&(page as f32 / 5.0).to_le_bytes());
+            let settings = settings_from_cstm(26, &legacy).unwrap();
+            assert_eq!(settings[&ANALYZER_TAB], page as f32, "legacy page {page}");
+        }
+
+        let selected = HashMap::from([(ANALYZER_TAB, 11.0)]);
+        let extended = cstm_from_settings(26, &selected, None).unwrap();
+        assert_eq!(u32::from_le_bytes(extended[..4].try_into().unwrap()), 11);
+        assert_eq!(
+            settings_from_cstm(26, &extended).unwrap()[&ANALYZER_TAB],
+            11.0
+        );
     }
 
     #[test]

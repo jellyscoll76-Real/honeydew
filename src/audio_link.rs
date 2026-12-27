@@ -151,7 +151,7 @@ pub fn buffer_mode(sound_mode: u8, low_latency: u8) -> BufferMode {
         return requested.unwrap_or(BufferMode::Native);
     }
     // Mobile presets are authoritative. A legacy raw-slider value must not
-    // silently override NATIVE or turn FAST into a 2048-frame callback.
+    // silently override NATIVE or turn FAST into a 2048-frame buffer target.
     mobile_buffer_mode(sound_mode)
 }
 
@@ -657,43 +657,50 @@ impl AudioLink {
         self.low_latency = low_latency;
     }
 
-    pub fn set_sound_mode(&mut self, song: &Song, sound_mode: u8) {
+    pub fn set_sound_mode(&mut self, song: &Song, sound_mode: u8) -> bool {
         if self.sound_mode == sound_mode {
-            return;
+            return true;
         }
+        let previous_mode = self.sound_mode;
         self.sound_mode = sound_mode;
         let mode = self.buffer_mode();
-        let Some(sink) = &mut self.sink else { return };
-        let seek = self.seeking.take().map(|(tick, _)| tick);
+        let Some(sink) = &mut self.sink else {
+            return true;
+        };
         if let Err(err) = sink.reopen(song, &self.samples, self.input.as_ref(), mode) {
-            warn(&format!("could not change sound mode: {err}"));
-            self.stream_failed = true;
-        } else {
-            self.stream_failed = false;
-            self.requested_rate = Some(song.sample_rate);
-            self.built_input.clone_from(&self.input);
-            self.resend_metronome();
-            self.resend_settings(song);
-            if let Some(range) = self.output_loop {
-                self.send(AudioCommand::SetLoop(range));
-            }
-            if let Some(tick) = seek {
-                self.send(AudioCommand::Seek(tick));
-            }
-            if let Some(bpm) = self.tempo {
-                self.send(AudioCommand::SetTempo(bpm as f32));
-            }
-            for (id, index, value) in self.controllers.clone() {
-                if let Some(channel) = song.channels.iter().position(|c| c.id == id) {
-                    self.send(AudioCommand::SetParam {
-                        channel,
-                        instance_id: 0,
-                        index,
-                        value,
-                    });
-                }
+            // A transactional sink reopen leaves its current stream intact on failure. Keep the
+            // selected preference aligned with the still-active profile and do not mute that stream.
+            self.sound_mode = previous_mode;
+            self.stream_failed = sink.snapshot().stream_failed;
+            warn(&format!("could not change sound mode; keeping the previous profile: {err}"));
+            return false;
+        }
+        let seek = self.seeking.take().map(|(tick, _)| tick);
+        self.stream_failed = false;
+        self.requested_rate = Some(song.sample_rate);
+        self.built_input.clone_from(&self.input);
+        self.resend_metronome();
+        self.resend_settings(song);
+        if let Some(range) = self.output_loop {
+            self.send(AudioCommand::SetLoop(range));
+        }
+        if let Some(tick) = seek {
+            self.send(AudioCommand::Seek(tick));
+        }
+        if let Some(bpm) = self.tempo {
+            self.send(AudioCommand::SetTempo(bpm as f32));
+        }
+        for (id, index, value) in self.controllers.clone() {
+            if let Some(channel) = song.channels.iter().position(|c| c.id == id) {
+                self.send(AudioCommand::SetParam {
+                    channel,
+                    instance_id: 0,
+                    index,
+                    value,
+                });
             }
         }
+        true
     }
 
     /// Reopens the running output at `song`'s sample rate (PR #87), the transport kept, the samples already loaded.
@@ -2226,7 +2233,7 @@ mod mobile_sound_mode_tests {
         });
         let before = song.clone();
         for mode in [3, 1, 0, 2] {
-            link.set_sound_mode(&song, mode);
+            assert!(link.set_sound_mode(&song, mode));
             assert!(link.running());
             assert_eq!(
                 rec.0.borrow().reopen_modes.last(),
@@ -2234,7 +2241,7 @@ mod mobile_sound_mode_tests {
             );
         }
         assert_eq!(rec.0.borrow().reopens, 4);
-        link.set_sound_mode(&song, 2);
+        assert!(link.set_sound_mode(&song, 2));
         assert_eq!(
             rec.0.borrow().reopens,
             4,
@@ -2248,6 +2255,25 @@ mod mobile_sound_mode_tests {
                 >= 5
         );
         assert_eq!(song, before);
+    }
+
+    #[test]
+    fn failed_mode_reopen_keeps_the_existing_sink_and_preference_alive() {
+        use super::testing::Recorder;
+        let rec = Recorder::default();
+        rec.0.borrow_mut().no_device = true;
+        let mut link = AudioLink {
+            sink: Some(Box::new(rec.clone())),
+            ..AudioLink::default()
+        };
+        let song = Song::default();
+
+        assert!(!link.set_sound_mode(&song, 1));
+        assert!(link.running(), "the prior stream must remain usable");
+        assert_eq!(link.buffer_mode(), BufferMode::Safe);
+        assert_eq!(rec.0.borrow().reopens, 1);
+        link.send(AudioCommand::SetLoop(Some((64, 256))));
+        assert!(rec.take().contains(&"SetLoop 64 256".to_owned()));
     }
 
     #[test]

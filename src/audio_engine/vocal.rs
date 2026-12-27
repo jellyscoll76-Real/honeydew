@@ -174,6 +174,7 @@ mod schedule_tests {
             pos: 0,
             key: 60,
             lyric: "la".into(),
+            continuation: false,
             dynamics: 0.75,
             breathiness: 0.2,
             formant: 0.6,

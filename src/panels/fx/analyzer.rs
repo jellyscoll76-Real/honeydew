@@ -1,5 +1,6 @@
-//! Analyzer (ID 26), UIHeight 10 U. Pages `SPECTRUM` (0) … `SETTINGS` (5), with the tab strip at the bottom. Its only
-//! param is `Enable`: every control is a module setting.
+//! Analyzer (ID 26), UIHeight 10 U. The legacy pages `SPECTRUM` (0) … `SETTINGS` (5) remain stable; the appended
+//! pages add selectable `WAVEFORM`, `CORRELATION`, `PEAK`, `RMS`, `LUFS` and `BALANCE` views without changing module
+//! identity. Its only param is `Enable`: every control is a module setting.
 //!
 //! The views draw the engine's analysis of the module's input (`banaforge_audio::analysis::analyzer`) in graph frames:
 //! The axes with their ticks and labels, the view's curves, the marker, then the Freeze and Zoom buttons and the
@@ -66,8 +67,8 @@ pub fn panel() -> Option<Panel> {
     Some(Panel::new(vstack([
         hstack([
             // `Mode` 2D shows the spectrum, 3D the spectrogram.
-            graph(1).show(Show::Not(&SPECTROGRAM)).draw(spectrum),
-            graph(2).show(SPECTROGRAM).draw(spectrogram),
+            graph(1).show(Show::Not(&SPECTROGRAM)).draw(dockable_spectrum),
+            graph(2).show(SPECTROGRAM).draw(dockable_spectrogram),
             side(
                 0,
                 spinner(3, "Mode").items(&["2D", "3D"]),
@@ -75,9 +76,9 @@ pub fn panel() -> Option<Panel> {
             ),
         ])
         .show(Show::Tab(0)),
-        hstack([graph(5).draw(oscilloscope), slider(6, "Threshold", level)]).show(Show::Tab(1)),
+        hstack([graph(5).draw(dockable_scope), slider(6, "Threshold", level)]).show(Show::Tab(1)),
         hstack([
-            graph(7).draw(loudness),
+            graph(7).draw(dockable_loudness),
             side(
                 2,
                 spinner(8, "Mode").items(&["LUFS 0.4s", "LUFS 3s", "True Peak", "RMS", "Peak"]),
@@ -85,12 +86,18 @@ pub fn panel() -> Option<Panel> {
             ),
         ])
         .show(Show::Tab(2)),
-        hstack([graph(10).mr(0.7).draw(vectorscope)]).show(Show::Tab(3)),
+        hstack([graph(10).mr(0.7).draw(dockable_stereo)]).show(Show::Tab(3)),
         hstack([
-            graph(11).draw(pitch_track),
+            graph(11).draw(dockable_pitch),
             slider(12, "Reference", reference),
         ])
         .show(Show::Tab(4)),
+        hstack([graph(13).draw(dockable_waveform)]).show(Show::Tab(6)),
+        hstack([graph(14).draw(dockable_correlation)]).show(Show::Tab(7)),
+        hstack([graph(15).draw(dockable_peak)]).show(Show::Tab(8)),
+        hstack([graph(16).draw(dockable_rms)]).show(Show::Tab(9)),
+        hstack([graph(17).draw(dockable_lufs)]).show(Show::Tab(10)),
+        hstack([graph(18).draw(dockable_balance)]).show(Show::Tab(11)),
         vstack([
             // The Spectrum's tilt. `Custom` shows its own value knob beside it; the other presets hide it.
             // Both rows share the width evenly and are equally tall, so the knobs line up.
@@ -119,11 +126,175 @@ pub fn panel() -> Option<Panel> {
         .show(Show::Tab(5)),
         tabs(
             19,
-            "SPECTRUM · SCOPE · LOUDNESS · STEREO · PITCH · SETTINGS",
+            "SPEC · OSC · LOUD · STEREO · PITCH · SET · WAVE · CORR · PEAK · RMS · LUFS · BAL",
         )
         .h(Size::U(1.25)),
-    ])))
+    ])).overlay(analyzer_overlay))
 }
+
+const DETACH_SETTING: u32 = 22;
+
+/// A detached window is rendered once by the module panel overlay, independently of which tab is currently visible.
+fn analyzer_overlay(
+    ui: &Ui,
+    cx: &UiCtx,
+    module: &ModuleInstance,
+    state: &PanelState,
+    _drawn: &[(u32, Rect)],
+    _content: Rect,
+    ink: Color32,
+) {
+    if setting(state, DETACH_SETTING, 0.0) < 0.5 {
+        return;
+    }
+    let window_id = ui.id().with(("advanced analyzer floating window", module.instance_id));
+    let mut open = ui.data(|d| d.get_temp::<bool>(window_id)).unwrap_or(true);
+    if !open {
+        return;
+    }
+    let last_view_id = ui.id().with(("advanced analyzer last view", module.instance_id));
+    let page = ui
+        .data(|d| d.get_temp::<usize>(last_view_id))
+        .unwrap_or_else(|| if state.tab == 5 { 0 } else { state.tab });
+    let Some(draw) = view_draw(page, state) else {
+        return;
+    };
+    let parent_graphs = Graphs::id(ui, module);
+    let parent_feed = super::live_analysis(ui, module.instance_id);
+    let mut floating_module = module.clone();
+    let mut floating_state = state.clone();
+    eframe::egui::Window::new("Advanced Analyzer")
+        .id(window_id)
+        .open(&mut open)
+        .default_size(vec2(cx.m.u(14.0), cx.m.u(8.0)))
+        .resizable(true)
+        .movable(true)
+        .collapsible(false)
+        .show(ui.ctx(), |window_ui| {
+            let child_graphs = Graphs::id(window_ui, &floating_module);
+            let child_feed = super::analysis_id(window_ui, module.instance_id);
+            let graphs = window_ui.data(|d| d.get_temp::<Graphs>(parent_graphs));
+            window_ui.data_mut(|d| {
+                if let Some(graphs) = graphs {
+                    d.insert_temp(child_graphs, graphs);
+                }
+                if let Some(feed) = parent_feed.clone() {
+                    d.insert_temp(child_feed, feed);
+                } else {
+                    d.remove_temp::<std::sync::Arc<[f32]>>(child_feed);
+                }
+            });
+            let rect = window_ui.available_rect_before_wrap().shrink(4.0);
+            let display_id = window_ui
+                .id()
+                .with(("floating analyzer display", module.instance_id));
+            draw(
+                window_ui,
+                cx,
+                display_id,
+                rect,
+                &mut floating_module,
+                &mut floating_state,
+                ink,
+            );
+            let graphs = window_ui.data(|d| d.get_temp::<Graphs>(child_graphs));
+            window_ui.data_mut(|d| {
+                if let Some(graphs) = graphs {
+                    d.insert_temp(parent_graphs, graphs);
+                }
+            });
+        });
+    ui.data_mut(|d| d.insert_temp(window_id, open));
+}
+
+fn view_draw(page: usize, state: &PanelState) -> Option<Draw> {
+    Some(match page {
+        0 if setting_item(setting(state, 3, 0.0)) == 1
+            && state.flags.get(SPECTRUM_ZOOM).copied().unwrap_or(0) == 0 => spectrogram,
+        0 => spectrum,
+        1 => oscilloscope,
+        2 => loudness,
+        3 => vectorscope,
+        4 => pitch_track,
+        6 => waveform_monitor,
+        7 => correlation_meter,
+        8 => peak_meter,
+        9 => rms_meter,
+        10 => lufs_meter,
+        11 => balance_meter,
+        _ => return None,
+    })
+}
+
+fn draw_or_detached(
+    ui: &mut Ui,
+    cx: &UiCtx,
+    id: Id,
+    rect: Rect,
+    module: &mut ModuleInstance,
+    state: &mut PanelState,
+    ink: Color32,
+    draw: Draw,
+) -> Vec<usize> {
+    let last_view_id = ui.id().with(("advanced analyzer last view", module.instance_id));
+    if state.tab != 5 {
+        ui.data_mut(|d| d.insert_temp(last_view_id, state.tab));
+    }
+    let window_id = ui.id().with(("advanced analyzer floating window", module.instance_id));
+    let open = ui.data(|d| d.get_temp::<bool>(window_id)).unwrap_or(true);
+    if setting(state, DETACH_SETTING, 0.0) >= 0.5 && open {
+        ui.painter().rect_filled(rect, 0.0, cx.theme.colors.module_fill.to_color32());
+        widgets::text_label(
+            ui,
+            cx,
+            rect.shrink(0.5 * cx.m.u(1.0)),
+            "Advanced Analyzer is floating. Close its window to reattach.",
+            FontSize::Pt8,
+            Align2::CENTER_CENTER,
+            cx.theme.colors.text.to_color32(),
+        );
+        Vec::new()
+    } else {
+        if !open {
+            state.settings.insert(DETACH_SETTING, 0.0);
+        }
+        let was_detached = setting(state, DETACH_SETTING, 0.0) >= 0.5;
+        let edits = draw(ui, cx, id, rect, module, state, ink);
+        if !was_detached && setting(state, DETACH_SETTING, 0.0) >= 0.5 {
+            ui.data_mut(|d| d.insert_temp(window_id, true));
+        }
+        edits
+    }
+}
+
+macro_rules! dockable_view {
+    ($name:ident, $draw:ident) => {
+        fn $name(
+            ui: &mut Ui,
+            cx: &UiCtx,
+            id: Id,
+            rect: Rect,
+            module: &mut ModuleInstance,
+            state: &mut PanelState,
+            ink: Color32,
+        ) -> Vec<usize> {
+            draw_or_detached(ui, cx, id, rect, module, state, ink, $draw)
+        }
+    };
+}
+
+dockable_view!(dockable_spectrum, spectrum);
+dockable_view!(dockable_spectrogram, spectrogram);
+dockable_view!(dockable_scope, oscilloscope);
+dockable_view!(dockable_loudness, loudness);
+dockable_view!(dockable_stereo, vectorscope);
+dockable_view!(dockable_pitch, pitch_track);
+dockable_view!(dockable_waveform, waveform_monitor);
+dockable_view!(dockable_correlation, correlation_meter);
+dockable_view!(dockable_peak, peak_meter);
+dockable_view!(dockable_rms, rms_meter);
+dockable_view!(dockable_lufs, lufs_meter);
+dockable_view!(dockable_balance, balance_meter);
 
 // The value texts, in each control's units.
 
@@ -717,8 +888,13 @@ impl Graphs {
             };
             widgets::button(ui, cx, &b, on).clicked()
         };
+        let detached = setting(state, DETACH_SETTING, 0.0) >= 0.5;
         let frozen = button(ui, 1.4, "freeze", IconId::Freeze, graph.frozen);
         let zoomed = view != View::Stereo && button(ui, 2.8, "zoom", IconId::Search, zoom);
+        let detach_clicked = !detached && button(ui, 4.2, "detach", IconId::Detach, detached);
+        if detach_clicked {
+            state.settings.insert(DETACH_SETTING, 1.0);
+        }
         // The overlay.
         if zoom {
             let painter = ui.painter();
@@ -735,7 +911,7 @@ impl Graphs {
         }
         // The input. A press on a button is the button's: the plot, which also takes drags, ignores it.
         let origin = ui.input(|i| i.pointer.press_origin());
-        let tiles = if view == View::Stereo { 1 } else { 2 };
+        let tiles = if view == View::Stereo { 2 } else { 3 };
         let on_button =
             origin.is_some_and(|o| (1..=tiles).any(|k| tile(1.4 * k as f32).contains(o)));
         let graph = &mut self.graphs[view as usize];
@@ -764,7 +940,7 @@ impl Graphs {
         }
         // What the input changed shows on the next frame.
         let touched = plot.is_pointer_button_down_on() || plot.clicked() || plot.double_clicked();
-        if frozen || zoomed || touched {
+        if frozen || zoomed || detach_clicked || touched {
             ui.ctx().request_repaint();
         }
     }
@@ -1343,6 +1519,455 @@ fn oscilloscope(
     Vec::new()
 }
 
+// ---- WAVEFORM AND STEREO METERS ----
+
+/// A dedicated waveform monitor over the same continuously refreshed bucket history as the oscilloscope. It does not
+/// trigger or allocate a second history; it draws each screen column's min/max envelope and latest sample.
+fn waveform_monitor(
+    ui: &mut Ui,
+    cx: &UiCtx,
+    id: Id,
+    rect: Rect,
+    module: &mut ModuleInstance,
+    state: &mut PanelState,
+    ink: Color32,
+) -> Vec<usize> {
+    let mut graphs = Graphs::load(ui, module, state);
+    let (x, y) = graphs.axes(
+        View::Scope,
+        (Axis::linear(-1.0, 0.0), Axis::linear(-1.5, 1.5)),
+    );
+    let frame = Frame {
+        x,
+        y,
+        x_labels: Some((&[-1.0, -0.5, 0.0], |v, p| format!("{v:.p$} s"))),
+        y_labels: Some((&[-1.0, 0.0, 1.0], |v, p| format!("{v:.p$}"))),
+        grid: (true, true),
+    };
+    let plot = frame.draw(ui, cx, rect, ink);
+    let feed = graphs.data(View::Scope, ui, module);
+    let mut curve = Vec::new();
+    if let Some(view) = &feed {
+        let len = view.scope.len();
+        let bucket_at = |seconds: f32| {
+            (((seconds + 1.0) * len as f32).floor() as usize).min(len.saturating_sub(1))
+        };
+        let at = |value: f32| plot.bottom() - y.pos(value).clamp(0.0, 1.0) * plot.height();
+        for (from, to) in columns(plot, cx.m.ppp(), 2.0) {
+            let first = bucket_at(x.value(((from - plot.left()) / plot.width()).clamp(0.0, 1.0)));
+            let last = bucket_at(x.value(((to - plot.left()) / plot.width()).clamp(0.0, 1.0)));
+            let lo = first.min(last);
+            let hi = first.max(last).min(len.saturating_sub(1));
+            if lo > hi || len == 0 {
+                continue;
+            }
+            let buckets = &view.scope[lo..=hi];
+            let low = buckets.iter().map(|b| b.0).fold(f32::INFINITY, f32::min);
+            let high = buckets.iter().map(|b| b.1).fold(f32::NEG_INFINITY, f32::max);
+            if !(low.is_finite() && high.is_finite()) {
+                continue;
+            }
+            let newest = buckets[buckets.len() - 1].2;
+            let px = pos2(to, at(newest));
+            let envelope = Rect::from_x_y_ranges(
+                from.max(plot.left())..=to.min(plot.right()).max(from.max(plot.left())),
+                at(high).min(at(low))..=at(high).max(at(low)),
+            );
+            ui.painter().rect_filled(envelope, 0.0, ink.gamma_multiply(0.55));
+            ui.painter().hline(
+                envelope.x_range(),
+                px.y,
+                Stroke::new(1.0 / cx.m.ppp(), ink),
+            );
+            curve.push(px);
+        }
+    }
+    let marker = Some((|seconds, value| format!("{seconds:.3} s : {value:.2}")) as fn(f32, f32) -> String);
+    graphs.finish(
+        ui,
+        cx,
+        id,
+        plot,
+        View::Scope,
+        state,
+        ink,
+        (x, y),
+        &curve,
+        marker,
+    );
+    graphs.store(ui, module);
+    Vec::new()
+}
+
+fn correlation_label(value: f32, precision: usize) -> String {
+    format!("{value:.precision$}")
+}
+
+/// The engine's actual L/R correlation history, shown on a −1…+1 scale. Negative values are explicitly labelled as
+/// anti-phase territory; no values are synthesized when the stream is absent.
+fn correlation_meter(
+    ui: &mut Ui,
+    cx: &UiCtx,
+    id: Id,
+    rect: Rect,
+    module: &mut ModuleInstance,
+    state: &mut PanelState,
+    ink: Color32,
+) -> Vec<usize> {
+    let mut graphs = Graphs::load(ui, module, state);
+    let rate = crate::panels::sample_rate(ui);
+    let rate = if rate.is_finite() && rate > 0.0 {
+        rate
+    } else {
+        48_000.0
+    };
+    let seconds = (engine::CORRELATIONS * banaforge_audio::analysis::BLOCK) as f32 / rate;
+    let full = (
+        Axis::linear(-seconds, 0.0),
+        Axis::linear(-1.0, 1.0),
+    );
+    let (x, y) = graphs.axes(View::Stereo, full);
+    let frame = Frame {
+        x,
+        y,
+        x_labels: Some((&[], |v, p| format!("{v:.p$} s"))),
+        y_labels: Some((&[-1.0, -0.5, 0.0, 0.5, 1.0], correlation_label)),
+        grid: (true, true),
+    };
+    let plot = frame.draw(ui, cx, rect, ink);
+    let feed = graphs.data(View::Stereo, ui, module);
+    let mut points = Vec::new();
+    if let Some(view) = &feed {
+        let len = view.correlations.len().max(1);
+        points = view
+            .correlations
+            .iter()
+            .enumerate()
+            .map(|(i, &value)| {
+                let age = (len - 1 - i) as f32 * banaforge_audio::analysis::BLOCK as f32 / rate;
+                pos2(
+                    plot.left() + x.pos(-age).clamp(0.0, 1.0) * plot.width(),
+                    plot.bottom() - y.pos(value.clamp(-1.0, 1.0)).clamp(0.0, 1.0) * plot.height(),
+                )
+            })
+            .collect();
+        ui.painter().add(Shape::line(
+            points.clone(),
+            Stroke::new(1.0 / cx.m.ppp(), ink),
+        ));
+        if let Some(&latest) = view.correlations.last() {
+            let status = if latest >= 0.0 {
+                format!("MONO COMPATIBLE  {latest:+.2}")
+            } else {
+                format!("PHASE CANCELLATION  {latest:+.2}")
+            };
+            let readout = Rect::from_min_size(
+                pos2(plot.left() + 0.3 * cx.m.u(1.0), plot.top() + 0.2 * cx.m.u(1.0)),
+                vec2((plot.width() - 0.6 * cx.m.u(1.0)).max(0.0), 0.8 * cx.m.u(1.0)),
+            );
+            widgets::text_label(
+                ui,
+                cx,
+                readout,
+                &status,
+                FontSize::Pt8,
+                Align2::LEFT_CENTER,
+                if latest < 0.0 {
+                    crate::theme::RECORD_COLOR.to_color32()
+                } else {
+                    cx.theme.colors.text.to_color32()
+                },
+            );
+        }
+    }
+    let marker = Some((|s, value| format!("{s:.2} s : {value:+.2}")) as fn(f32, f32) -> String);
+    graphs.finish(
+        ui,
+        cx,
+        id,
+        plot,
+        View::Stereo,
+        state,
+        ink,
+        (x, y),
+        &points,
+        marker,
+    );
+    graphs.store(ui, module);
+    Vec::new()
+}
+
+/// One actual engine meter history (Peak 0, RMS 2, LUFS momentary 3) with its held maximum. Each sample remains on
+/// the engine's 50 ms measurement cadence; the UI only maps the published history to geometry.
+fn level_history(
+    ui: &mut Ui,
+    cx: &UiCtx,
+    id: Id,
+    rect: Rect,
+    module: &mut ModuleInstance,
+    state: &mut PanelState,
+    ink: Color32,
+    meter: usize,
+    title: &'static str,
+    unit: &'static str,
+) -> Vec<usize> {
+    let mut graphs = Graphs::load(ui, module, state);
+    let full = (Axis::linear(-20.0, 0.0), Axis::linear(-90.0, 12.0));
+    let (x, y) = graphs.axes(View::Loudness, full);
+    let frame = Frame {
+        x,
+        y,
+        x_labels: Some((&[], |v, p| format!("{v:.p$} s"))),
+        y_labels: Some((&LOUDNESS_Y, db_label)),
+        grid: (true, true),
+    };
+    let plot = frame.draw(ui, cx, rect, ink);
+    let feed = graphs.data(View::Loudness, ui, module);
+    let mut points = Vec::new();
+    if let Some(view) = &feed {
+        let entries = &view.loudness[meter];
+        let count = entries.len();
+        points = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &value)| {
+                if value <= engine::FLOOR || !value.is_finite() {
+                    return None;
+                }
+                let age = (count.saturating_sub(1 + i)) as f32 * 0.05;
+                let at = -age;
+                let px = x.pos(at);
+                (0.0..=1.0).contains(&px).then(|| {
+                    pos2(
+                        plot.left() + px * plot.width(),
+                        plot.bottom() - y.pos(value).clamp(0.0, 1.0) * plot.height(),
+                    )
+                })
+            })
+            .collect();
+        ui.painter().add(Shape::line(
+            points.clone(),
+            Stroke::new(1.0 / cx.m.ppp(), ink),
+        ));
+        let held = view.maxima[meter];
+        if held > engine::FLOOR && held.is_finite() {
+            let py = plot.bottom() - y.pos(held).clamp(0.0, 1.0) * plot.height();
+            ui.painter().hline(
+                plot.x_range(),
+                py,
+                Stroke::new(1.0 / cx.m.ppp(), ink.gamma_multiply(0.55)),
+            );
+        }
+        let current = entries.last().copied().unwrap_or(engine::FLOOR);
+        if current > engine::FLOOR && current.is_finite() {
+            let label = format!("{title}  {current:.1} {unit}   HOLD  {held:.1} {unit}");
+            let readout = Rect::from_min_size(
+                pos2(plot.left() + 0.3 * cx.m.u(1.0), plot.top() + 0.2 * cx.m.u(1.0)),
+                vec2((plot.width() - 0.6 * cx.m.u(1.0)).max(0.0), 0.8 * cx.m.u(1.0)),
+            );
+            widgets::text_label(
+                ui,
+                cx,
+                readout,
+                &label,
+                FontSize::Pt8,
+                Align2::LEFT_CENTER,
+                cx.theme.colors.text.to_color32(),
+            );
+        }
+    }
+    let marker = Some((|s, level| format!("{s:.2} s : {level:.1} dB")) as fn(f32, f32) -> String);
+    graphs.finish(
+        ui,
+        cx,
+        id,
+        plot,
+        View::Loudness,
+        state,
+        ink,
+        (x, y),
+        &points,
+        marker,
+    );
+    graphs.store(ui, module);
+    Vec::new()
+}
+
+fn peak_meter(
+    ui: &mut Ui,
+    cx: &UiCtx,
+    id: Id,
+    rect: Rect,
+    module: &mut ModuleInstance,
+    state: &mut PanelState,
+    ink: Color32,
+) -> Vec<usize> {
+    level_history(ui, cx, id, rect, module, state, ink, 0, "PEAK", "dBFS")
+}
+
+fn rms_meter(
+    ui: &mut Ui,
+    cx: &UiCtx,
+    id: Id,
+    rect: Rect,
+    module: &mut ModuleInstance,
+    state: &mut PanelState,
+    ink: Color32,
+) -> Vec<usize> {
+    level_history(ui, cx, id, rect, module, state, ink, 2, "RMS", "dBFS")
+}
+
+fn lufs_meter(
+    ui: &mut Ui,
+    cx: &UiCtx,
+    id: Id,
+    rect: Rect,
+    module: &mut ModuleInstance,
+    state: &mut PanelState,
+    ink: Color32,
+) -> Vec<usize> {
+    let mut graphs = Graphs::load(ui, module, state);
+    let full = (Axis::linear(-20.0, 0.0), Axis::linear(-90.0, 12.0));
+    let (x, y) = graphs.axes(View::Loudness, full);
+    let frame = Frame {
+        x,
+        y,
+        x_labels: Some((&[], |v, p| format!("{v:.p$} s"))),
+        y_labels: Some((&LOUDNESS_Y, db_label)),
+        grid: (true, true),
+    };
+    let plot = frame.draw(ui, cx, rect, ink);
+    let feed = graphs.data(View::Loudness, ui, module);
+    let mut momentary_curve = Vec::new();
+    if let Some(view) = &feed {
+        let points = |entries: &[f32]| {
+            let count = entries.len();
+            entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &value)| {
+                    if value <= engine::FLOOR || !value.is_finite() {
+                        return None;
+                    }
+                    let age = count.saturating_sub(1 + i) as f32 * 0.05;
+                    let px = x.pos(-age);
+                    (0.0..=1.0).contains(&px).then(|| {
+                        pos2(
+                            plot.left() + px * plot.width(),
+                            plot.bottom() - y.pos(value).clamp(0.0, 1.0) * plot.height(),
+                        )
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        momentary_curve = points(&view.loudness[3]);
+        let short_term_curve = points(&view.loudness[4]);
+        ui.painter().add(Shape::line(
+            momentary_curve.clone(),
+            Stroke::new(1.0 / cx.m.ppp(), ink),
+        ));
+        ui.painter().add(Shape::line(
+            short_term_curve,
+            Stroke::new(2.0 / cx.m.ppp(), cx.theme.colors.accent.to_color32()),
+        ));
+        if let Some(integrated) = view.integrated {
+            let py = plot.bottom() - y.pos(integrated).clamp(0.0, 1.0) * plot.height();
+            ui.painter().hline(
+                plot.x_range(),
+                py,
+                Stroke::new(1.0 / cx.m.ppp(), cx.theme.colors.text.to_color32()),
+            );
+        }
+        let momentary = view.loudness[3].last().copied().unwrap_or(engine::FLOOR);
+        let short_term = view.loudness[4].last().copied().unwrap_or(engine::FLOOR);
+        let label = format!(
+            "M {:.1}  S {:.1}  I {:.1} LUFS",
+            momentary,
+            short_term,
+            view.integrated.unwrap_or(engine::FLOOR)
+        );
+        let readout = Rect::from_min_size(
+            pos2(plot.left() + 0.3 * cx.m.u(1.0), plot.top() + 0.2 * cx.m.u(1.0)),
+            vec2((plot.width() - 0.6 * cx.m.u(1.0)).max(0.0), 0.8 * cx.m.u(1.0)),
+        );
+        widgets::text_label(
+            ui,
+            cx,
+            readout,
+            &label,
+            FontSize::Pt8,
+            Align2::LEFT_CENTER,
+            cx.theme.colors.text.to_color32(),
+        );
+    }
+    let marker = Some((|s, level| format!("{s:.2} s : {level:.1} LUFS")) as fn(f32, f32) -> String);
+    graphs.finish(
+        ui,
+        cx,
+        id,
+        plot,
+        View::Loudness,
+        state,
+        ink,
+        (x, y),
+        &momentary_curve,
+        marker,
+    );
+    graphs.store(ui, module);
+    Vec::new()
+}
+
+/// The analyzer engine's smoothed left/right energy balance (−1 right, +1 left), with an explicit centre reference.
+fn balance_meter(
+    ui: &mut Ui,
+    cx: &UiCtx,
+    id: Id,
+    rect: Rect,
+    module: &mut ModuleInstance,
+    state: &mut PanelState,
+    ink: Color32,
+) -> Vec<usize> {
+    let mut graphs = Graphs::load(ui, module, state);
+    let feed = graphs.data(View::Stereo, ui, module);
+    let fill = cx.theme.colors.control_fill.to_color32();
+    let text = cx.theme.colors.text.to_color32();
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, fill);
+    let center = rect.center().x;
+    let mid_y = rect.center().y;
+    painter.hline(
+        rect.x_range(),
+        mid_y,
+        Stroke::new(1.0 / cx.m.ppp(), text.gamma_multiply(0.45)),
+    );
+    let balance = feed
+        .as_ref()
+        .map_or(0.0, |view| view.petal.balance.clamp(-1.0, 1.0));
+    let x = center + balance * rect.width() * 0.45;
+    let bar = Rect::from_min_max(pos2(center.min(x), mid_y - 0.35 * cx.m.u(1.0)), pos2(center.max(x), mid_y + 0.35 * cx.m.u(1.0)));
+    painter.rect_filled(bar, 2.0, ink.gamma_multiply(0.8));
+    painter.line_segment(
+        [pos2(center, rect.top()), pos2(center, rect.bottom())],
+        Stroke::new(1.0 / cx.m.ppp(), text),
+    );
+    let label = if balance.abs() < 0.01 {
+        "CENTER  0.00".to_owned()
+    } else if balance > 0.0 {
+        format!("LEFT  {balance:.2}")
+    } else {
+        format!("RIGHT  {:.2}", -balance)
+    };
+    let readout = Rect::from_min_size(
+        pos2(rect.left() + 0.3 * cx.m.u(1.0), rect.top() + 0.2 * cx.m.u(1.0)),
+        vec2((rect.width() - 0.6 * cx.m.u(1.0)).max(0.0), 0.8 * cx.m.u(1.0)),
+    );
+    widgets::text_label(ui, cx, readout, &label, FontSize::Pt8, Align2::CENTER_CENTER, text);
+    let axis = (Axis::linear(-1.0, 1.0), Axis::linear(-1.0, 1.0));
+    graphs.finish(ui, cx, id, rect, View::Stereo, state, ink, axis, &[], None);
+    graphs.store(ui, module);
+    Vec::new()
+}
+
 // ---- LOUDNESS ----
 
 const LOUDNESS_Y: [f32; 12] = [
@@ -1694,7 +2319,7 @@ fn pitch_track(
 const TABS: Row = row(
     19,
     Widget::Tabs,
-    "SPECTRUM · SCOPE · LOUDNESS · STEREO · PITCH · SETTINGS",
+    "SPEC · OSC · LOUD · STEREO · PITCH · SET · WAVE · CORR · PEAK · RMS · LUFS · BAL",
     [0.0, 6.74, 14.0, 1.25],
 )
 .h(Size::U(1.25));
@@ -1792,6 +2417,42 @@ pub const REFERENCE: Reference = Reference {
             name: "PITCH",
             tab: 4,
             rows: &[graph(11), slider(12, "Reference").value("440 Hz"), TABS],
+            ..Case::DEFAULT
+        },
+        Case {
+            name: "WAVEFORM MONITOR",
+            tab: 6,
+            rows: &[graph(13), TABS],
+            ..Case::DEFAULT
+        },
+        Case {
+            name: "CORRELATION METER",
+            tab: 7,
+            rows: &[graph(14), TABS],
+            ..Case::DEFAULT
+        },
+        Case {
+            name: "PEAK METER",
+            tab: 8,
+            rows: &[graph(15), TABS],
+            ..Case::DEFAULT
+        },
+        Case {
+            name: "RMS METER",
+            tab: 9,
+            rows: &[graph(16), TABS],
+            ..Case::DEFAULT
+        },
+        Case {
+            name: "LUFS METER",
+            tab: 10,
+            rows: &[graph(17), TABS],
+            ..Case::DEFAULT
+        },
+        Case {
+            name: "BALANCE METER",
+            tab: 11,
+            rows: &[graph(18), TABS],
             ..Case::DEFAULT
         },
         Case {
@@ -1922,6 +2583,21 @@ mod live {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn the_added_visual_modes_are_selectable_and_render_from_engine_history() {
+        let signal = slab(1.0, tone(440.0, 0.5));
+        for (tab, leaf) in [(6, 13), (7, 14), (8, 15), (9, 16), (10, 17), (11, 18)] {
+            assert!(view_draw(tab, &PanelState::default()).is_some(), "tab {tab}");
+            let shapes = drawn(leaf, tab, &[], &signal, 1.0);
+            assert!(!shapes.is_empty(), "tab {tab}, leaf {leaf}");
+        }
+        let state = PanelState {
+            settings: std::collections::HashMap::from([(3, 1.0)]),
+            ..PanelState::default()
+        };
+        assert!(view_draw(0, &state).is_some());
     }
 
     #[test]
